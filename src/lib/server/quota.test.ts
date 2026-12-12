@@ -232,7 +232,10 @@ test('deployments on separate workers cannot allocate the same team budget concu
   const deploying = executeApplicationDeploy(first);
   await pulling;
   try {
-    expect(await executeApplicationDeploy(second)).toMatchObject({ success: false, statusCode: 409 });
+    // Busy on the team budget, not on the second worker: the message must say so.
+    expect(await executeApplicationDeploy(second)).toMatchObject({
+      success: false, statusCode: 409, message: expect.stringContaining('another of its workers'),
+    });
   } finally { release(); }
   expect(await deploying).toMatchObject({ success: true });
   const recorded = db.select().from(containers).where(eq(containers.applicationId, first)).all();

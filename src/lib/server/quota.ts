@@ -3,7 +3,7 @@ import { db } from '#lib/db/index.ts';
 import { applications, containers, teamQuotas } from '#lib/db/schema.ts';
 import { eq, inArray } from 'drizzle-orm';
 import type { DeploymentPlan } from './deploy/plan';
-import { withLock } from './locks';
+import { LockError, withLock } from './locks';
 
 export interface QuotaVerdict { allowed: boolean; message?: string; }
 const OK: QuotaVerdict = { allowed: true };
@@ -28,11 +28,34 @@ export function createApplicationWithQuota(values: typeof applications.$inferIns
   });
 }
 
+/**
+ * The team's quota lock is held by a deploy on one of its other workers. A
+ * subclass of LockError so every retry-as-409 path keeps working, but it names
+ * the real cause: the worker-scoped message would send the user looking at the
+ * wrong worker.
+ */
+export class TeamQuotaBusyError extends LockError {
+  constructor() {
+    super(
+      'Another deploy for this team is already running on another of its workers. Team quotas are ' +
+      'checked across all of them, so the team\'s deploys run one at a time. Try again once it finishes.',
+    );
+    this.name = 'TeamQuotaBusyError';
+  }
+}
+
 /** A team can deploy onto several workers; their allocations must not overlap. */
 export function withTeamDeployQuota<T>(teamId: string | null, callback: () => Promise<T>): Promise<T> {
-  return teamId
-    ? withLock(`quota:team:${teamId}`, { operation: 'allocate team deployment resources' }, callback)
-    : callback();
+  if (!teamId) return callback();
+  // Only a failure to acquire the lock is "busy". A LockError from inside the
+  // callback belongs to whatever it was doing and keeps its own meaning.
+  let acquired = false;
+  return withLock(`quota:team:${teamId}`, { operation: 'allocate team deployment resources' }, () => {
+    acquired = true;
+    return callback();
+  }).catch((error) => {
+    throw !acquired && error instanceof LockError ? new TeamQuotaBusyError() : error;
+  });
 }
 
 export interface ContainerResources { cpuLimitCores: number | null; memoryLimitBytes: number | null; }

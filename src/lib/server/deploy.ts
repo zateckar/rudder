@@ -51,7 +51,7 @@ import {
 } from '#lib/server/deploy/failure-logs.ts';
 import { pickFreePort } from '#lib/server/ports.ts';
 import { claimDeploymentDomains, DomainReservationError, withApplicationDeploymentDomains } from '#lib/server/domains.ts';
-import { checkDeployQuota, plannedResources, withTeamDeployQuota } from './quota';
+import { checkDeployQuota, plannedResources, TeamQuotaBusyError, withTeamDeployQuota } from './quota';
 import { imageUpdateConfigurationIsCurrent, imageUpdateIsDue, resolveApplicationImageUpdate } from './image-updates';
 // Traefik needs the OIDC client secret in the container's labels; Rudder's own
 // database does not, and used to keep a plaintext copy of it there.
@@ -842,6 +842,7 @@ export async function executeApplicationDeploy(
           options.rollback?.configuration)),
     );
   } catch (e) {
+    if (e instanceof TeamQuotaBusyError) return { success: false, message: e.message, statusCode: 409 };
     if (e instanceof LockError) return busyResult(target.worker.name);
     if (e instanceof DomainReservationError) return { success: false, message: e.message, statusCode: 409 };
     if (e instanceof ManifestError) return { success: false, message: e.message, statusCode: 400 };
