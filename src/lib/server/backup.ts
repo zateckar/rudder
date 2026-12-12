@@ -2,7 +2,7 @@ import { db, sqlite } from '#lib/db/index.ts';
 import { backupConfig } from '#lib/db/schema.ts';
 import { decrypt } from '#lib/server/encryption.ts';
 import { createHmac } from 'crypto';
-import { readFileSync, unlinkSync, existsSync, mkdirSync } from 'fs';
+import { unlinkSync, existsSync, mkdirSync, chmodSync, statSync } from 'fs';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
 import { resolveDbPath } from './paths';
@@ -103,10 +103,13 @@ export async function performBackup(): Promise<{ success: boolean; message: stri
     return { success: false, message: msg };
   }
 
-  // Stage a snapshot to upload from.
+  // Stage a snapshot to upload from. The snapshot is a full copy of the database,
+  // so the directory is private to this process. The mode is applied after
+  // creation too, because mkdir ignores it for a directory that already exists.
   if (!existsSync(TEMP_DIR)) {
-    mkdirSync(TEMP_DIR, { recursive: true });
+    mkdirSync(TEMP_DIR, { recursive: true, mode: 0o700 });
   }
+  chmodSync(TEMP_DIR, 0o700);
 
   const now = new Date();
   const blobName = `rudder-backup-${formatDate(now)}.db`;
@@ -126,6 +129,9 @@ export async function performBackup(): Promise<{ success: boolean; message: stri
     // same connection the application writes on, includes the WAL, and writes a
     // single self-contained file, all while other queries keep running.
     sqlite.run('VACUUM INTO ?', [tempPath]);
+    // VACUUM INTO creates the file with the process umask, so it is made private
+    // explicitly as well as through the directory.
+    chmodSync(tempPath, 0o600);
   } catch (e: any) {
     const msg = 'Failed to snapshot database: ' + e.message;
     await updateStatus('failed: ' + msg);
@@ -133,7 +139,11 @@ export async function performBackup(): Promise<{ success: boolean; message: stri
   }
 
   try {
-    const fileData = readFileSync(tempPath);
+    // Streamed from disk rather than read into memory: a database can be large,
+    // and the whole copy used to be held in the heap for the duration of the
+    // upload. Only the length is needed up front, for the signature and the
+    // Content-Length Azure requires.
+    const fileSize = statSync(tempPath).size;
     const account = config.storageAccountName;
     const container = config.containerName;
     const contentType = 'application/octet-stream';
@@ -152,7 +162,7 @@ export async function performBackup(): Promise<{ success: boolean; message: stri
       accessKey,
       path,
       msHeaders,
-      fileData.length,
+      fileSize,
       contentType,
     );
 
@@ -162,11 +172,11 @@ export async function performBackup(): Promise<{ success: boolean; message: stri
       method: 'PUT',
       headers: {
         'Content-Type': contentType,
-        'Content-Length': String(fileData.length),
+        'Content-Length': String(fileSize),
         'Authorization': auth,
         ...msHeaders,
       },
-      body: fileData,
+      body: Bun.file(tempPath),
     });
 
     if (!response.ok) {
