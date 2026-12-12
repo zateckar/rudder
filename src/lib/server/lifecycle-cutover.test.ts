@@ -3,7 +3,7 @@ import { db, sqlite } from '#lib/db/index.ts';
 import { applicationOperations, applications, containers, deployments, workers } from '#lib/db/schema.ts';
 import { desc, eq } from 'drizzle-orm';
 import { commitGenerationCutover, revertGenerationCutover, revertRetainedGenerationCutover } from './lifecycle-cutover';
-import { executeApplicationDeploy, executeFastRollback, sweepExpiredGenerations, sweepInterruptedGenerations } from './deploy';
+import { executeApplicationDeploy, executeFastRollback, replicasOfRetainedGeneration, sweepExpiredGenerations, sweepInterruptedGenerations } from './deploy';
 import { withLock, workerDeployLock } from './locks';
 import { recoverInterruptedDeploymentHistory } from './recover';
 import { expectedRoutingHash } from './routing-convergence';
@@ -278,6 +278,23 @@ describe('legacy redeploy removal', () => {
     await expect(executeApplicationDeploy(appId)).rejects.toThrow('Could not remove previous container old');
     expect(row(oldId)).toBeDefined();
     expect(started).toEqual([]);
+  });
+});
+
+describe('fast rollback replica count', () => {
+  const single = { type: 'single' as const, manifest: '{"image":"nginx"}' };
+  test('a single-container generation restores the count it ran with', () => {
+    expect(replicasOfRetainedGeneration(single, [{}, {}, {}])).toBe(3);
+  });
+  test('a Kubernetes manifest restores its own spec.replicas, defaulting to one', () => {
+    const k8s = { type: 'k8s' as const, manifest: '{"spec":{"replicas":4}}' };
+    expect(replicasOfRetainedGeneration(k8s, [{}], { manifest: '{"spec":{"replicas":2}}' })).toBe(2);
+    expect(replicasOfRetainedGeneration({ type: 'k8s', manifest: '{"spec":{}}' }, [{}])).toBe(1);
+    expect(replicasOfRetainedGeneration({ type: 'k8s', manifest: 'kind: Deployment' }, [{}])).toBeUndefined();
+  });
+  test('a generation with no recorded count leaves the column alone', () => {
+    expect(replicasOfRetainedGeneration({ type: 'compose', manifest: 'services: {}' }, [{}, {}])).toBeUndefined();
+    expect(replicasOfRetainedGeneration(single, [])).toBeUndefined();
   });
 });
 

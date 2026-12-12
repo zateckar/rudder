@@ -1823,6 +1823,31 @@ async function rollbackWithinLock(
   }
 }
 
+/**
+ * The replica count a retained generation ran with, for a fast rollback to restore.
+ *
+ * The deployment row does not record one, so it is read from what the generation
+ * kept: a single-container generation has one retained container per replica,
+ * and a Kubernetes manifest carries `spec.replicas`. Anything else has no record,
+ * and the column is left as it is.
+ */
+export function replicasOfRetainedGeneration(
+  app: Pick<typeof applications.$inferSelect, 'type' | 'manifest'>,
+  retained: ReadonlyArray<unknown>,
+  configuration?: DeploymentConfiguration,
+): number | undefined {
+  if (app.type === 'single') return retained.length > 0 ? retained.length : undefined;
+  if (app.type === 'k8s') {
+    try {
+      const replicas = JSON.parse(configuration?.manifest ?? app.manifest ?? '')?.spec?.replicas ?? 1;
+      return Number.isInteger(replicas) && replicas >= 1 ? replicas : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
 async function rollbackWithClient(
   app: typeof applications.$inferSelect,
   worker: typeof workers.$inferSelect,
@@ -1875,7 +1900,9 @@ async function rollbackWithClient(
   // Keep the target boot-ineligible until it is committed active.
   for (const row of retained) await suppressContainerRestart(podmanClient, row);
   for (const row of current) await suppressContainerRestart(podmanClient, row);
-  commitGenerationCutover(worker.id, retained.map((c) => c.id), current.map((c) => c.id), deploymentId, app.id, 'running', configuration);
+  const replicas = replicasOfRetainedGeneration(app, retained, configuration);
+  const restored = replicas === undefined ? configuration : { ...configuration, replicas };
+  commitGenerationCutover(worker.id, retained.map((c) => c.id), current.map((c) => c.id), deploymentId, app.id, 'running', restored);
   for (const row of retained) await restoreContainerRestart(podmanClient, row);
   const routingHash = await expectedRoutingHash(worker.id);
   if (current.length) db.update(containers).set({ drainConfigHash: routingHash })
@@ -1894,8 +1921,13 @@ async function rollbackWithClient(
       // Restore one active generation atomically. The candidate stays running
       // until its exclusion is acknowledged: the worker may have installed it.
       for (const row of retained) await suppressContainerRestart(podmanClient, row);
-      const originalConfiguration = configuration
-        ? { manifest: app.manifest, environment: app.environment, volumes: app.volumes }
+      // Put back exactly what the cutover overwrote: the configuration when a
+      // rollback wrote one, and the replica count when it was restored.
+      const originalConfiguration = restored
+        ? {
+          ...(configuration ? { manifest: app.manifest, environment: app.environment, volumes: app.volumes } : {}),
+          ...(replicas !== undefined ? { replicas: app.replicas } : {}),
+        }
         : undefined;
       revertRetainedGenerationCutover(worker.id, app.id, app.desiredStatus, current, retained, originalConfiguration, deploymentId);
       for (const row of current) {
