@@ -1,7 +1,7 @@
 import { redirect } from '@sveltejs/kit';
 import { db } from '#lib/db/index.ts';
 import { teams, teamMembers, users, apiKeys } from '#lib/db/schema.ts';
-import { eq, and } from 'drizzle-orm';
+import { eq, and, getTableColumns } from 'drizzle-orm';
 import { requirePageUser } from '#lib/server/auth.ts';
 
 export const load = async (event: { params: { id: string }; locals: App.Locals }) => {
@@ -33,8 +33,10 @@ export const load = async (event: { params: { id: string }; locals: App.Locals }
     .where(eq(teamMembers.teamId, team.id))
     .all();
 
-  // Load API keys for this team (team-scoped + global keys for admins)
-  const teamApiKeys = await db.select()
+  // This team's API keys, without `keyHash`: `/api/api-keys` strips it, and the
+  // page has no more reason to hand authentication material to every member.
+  const { keyHash: _keyHash, ...keyColumns } = getTableColumns(apiKeys);
+  const teamApiKeys = await db.select(keyColumns)
     .from(apiKeys)
     .where(eq(apiKeys.teamId, team.id))
     .all();
