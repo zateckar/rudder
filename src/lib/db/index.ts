@@ -26,6 +26,12 @@ if (!existsSync(dbDir)) {
 // any live connection or background task can write to the replacement file.
 if (applyPendingDatabaseRestore(dbPath)) console.log('[db] Applied staged database restore.');
 const sqlite = new Database(dbPath);
+// Wait briefly for a lock held by another connection instead of failing at
+// once. Only a second process contends (the instance lease stops it soon
+// after), or a tool such as the sqlite3 shell. Without it, a second process
+// booting a new database died with SQLITE_BUSY mid-migration, before the lease
+// could say why. The wait is synchronous, so it stays short.
+sqlite.run('PRAGMA busy_timeout = 5000');
 sqlite.run('PRAGMA journal_mode = WAL');
 
 // `PRAGMA foreign_keys` is deliberately not set yet. SQLite's default is off,
@@ -62,8 +68,38 @@ const db = drizzle(sqlite, { schema });
 // The failure this cannot prevent is a column that the baseline's IF NOT EXISTS
 // skipped on an existing database — see `verifySchema` below, which is why the
 // silence is over.
+/** Creation time of the newest applied migration, or null before the first. */
+function appliedMigrationHead(): number | null {
+  try {
+    const row = sqlite.query('SELECT max(created_at) AS head FROM __drizzle_migrations').get() as { head: number | null };
+    return row.head;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Drizzle reads which migrations are applied before it opens its transaction,
+ * so a second process booting at the same moment applies the same ones again
+ * and fails on the first statement that is not idempotent. Its transaction
+ * rolls back whole, so the failure is harmless; it is retried when the applied
+ * head moved meanwhile, which is the other process having done the work.
+ */
+function applyMigrations(): void {
+  for (let attempt = 1; ; attempt++) {
+    const before = appliedMigrationHead();
+    try {
+      migrate(db, { migrationsFolder: resolveMigrationsDir() });
+      return;
+    } catch (e) {
+      if (attempt >= 3 || appliedMigrationHead() === before) throw e;
+      console.warn('[db] Another process applied migrations at the same time; checking again.');
+    }
+  }
+}
+
 try {
-  migrate(db, { migrationsFolder: resolveMigrationsDir() });
+  applyMigrations();
 } catch (e) {
   // Fatal, unlike most startup work here. Every query in the application is
   // written against schema.ts; if the database could not be brought to it there
@@ -193,18 +229,21 @@ export { db, sqlite };
     if (!existingAdmin) {
       const hashed = await Bun.password.hash(password, { algorithm: 'bcrypt', cost: 12 });
       const now = Math.floor(Date.now() / 1000); // Unix seconds (Drizzle timestamp mode)
-      sqlite.run(
+      // Another process booting the same new database may have inserted it
+      // during the hash above. That process wins, and this one then refuses to
+      // start at the instance lease, rather than crash on the unique email.
+      const { changes } = sqlite.run(
         `INSERT INTO users (id, username, email, password_hash, full_name, role, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`,
         [crypto.randomUUID(), 'admin', 'admin@localhost', hashed, 'Administrator', 'admin', now, now]
       );
       // Branches on where the password came from, not on the environment. It
       // used to branch on `isProduction`, so a developer who had set
       // ADMIN_PASSWORD was told the account's password was "admin" — the one
       // thing on this line they might act on, and wrong.
-      if (process.env.ADMIN_PASSWORD) {
+      if (changes && process.env.ADMIN_PASSWORD) {
         console.log('[db] Admin user "admin" created with the password from ADMIN_PASSWORD.');
-      } else {
+      } else if (changes) {
         console.warn('[db] Created default admin user (username: admin, password: admin). Set ADMIN_PASSWORD for production.');
       }
     }
