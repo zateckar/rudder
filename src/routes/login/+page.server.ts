@@ -22,7 +22,9 @@ async function recordFailedLogin(username: string, ip: string) {
       action: 'LOGIN_FAILED',
       resourceType: 'auth',
       resourceId: null,
-      details: JSON.stringify({ username, ip }),
+      // Whatever the caller typed, so bounded: this runs before any account is
+      // known to exist.
+      details: JSON.stringify({ username: username.slice(0, 128), ip }),
       createdAt: new Date(),
     });
   } catch (e) {
@@ -76,7 +78,9 @@ export const actions = {
 
     if (!ipLimit.allowed || !userLimit.allowed) {
       const retry = Math.max(ipLimit.retryAfterSeconds, userLimit.retryAfterSeconds);
-      await recordFailedLogin(username, ip);
+      // Not audited. The failures that filled the bucket already were, and
+      // recording every refused attempt let an unauthenticated flood write one
+      // audit row per request for as long as it kept sending.
       return fail(429, {
         error: `Too many login attempts. Try again in ${Math.ceil(retry / 60)} minute(s).`,
       });
