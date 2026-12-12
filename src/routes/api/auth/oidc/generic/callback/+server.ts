@@ -263,7 +263,12 @@ export async function GET({ url, cookies }: { url: URL; cookies: any }) {
     } else {
       if (!cfg.allowRegistration) throw redirect(302, '/login?error=oidc_registration_disabled');
 
-      const finalUsername = username || (() => {
+      // A provider username another account already holds fails the unique
+      // constraint, which was a 500 on first login. The generated form is used
+      // instead, as when the provider sends none.
+      const usernameFree = username &&
+        !tx.select({ id: users.id }).from(users).where(eq(users.username, username)).get();
+      const finalUsername = (usernameFree && username) || (() => {
         const base = email.split('@')[0].replace(/[^a-z0-9]/gi, '').toLowerCase().slice(0, 20);
         return `${base}${Math.floor(Math.random() * 9000) + 1000}`;
       })();

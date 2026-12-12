@@ -64,12 +64,20 @@ test('generic login only issues a session for the configured issuer and matching
     id: configId, enabled: true, clientId: 'rudder', ...providerConfig(provider), createdAt: now, updatedAt: now,
   }).run();
 
+  // The provider's username belongs to another account already: registration
+  // must pick another one rather than fail the unique constraint.
+  const takenUsername = `taken-${configId.slice(0, 8)}`;
+  const holderId = crypto.randomUUID();
+  db.insert(users).values({ id: holderId, username: takenUsername, email: `${holderId}@example.test`,
+    fullName: 'Holder', role: 'member', createdAt: now, updatedAt: now }).run();
   let token: string;
   let userInfoSubject = 'other-member';
   const fetchStub = async (input: Parameters<typeof fetch>[0]) => {
     const endpoint = new URL(String(input)).pathname.split('/').at(-1);
     if (endpoint === 'token') return Response.json({ id_token: token, access_token: 'provider-access-token' });
-    if (endpoint === 'userinfo') return Response.json({ sub: userInfoSubject, email, email_verified: true });
+    if (endpoint === 'userinfo') {
+      return Response.json({ sub: userInfoSubject, email, email_verified: true, preferred_username: takenUsername });
+    }
     if (endpoint === 'keys') return Response.json({ keys: [jwk] });
     throw new Error('Unexpected provider request');
   };
@@ -99,6 +107,7 @@ test('generic login only issues a session for the configured issuer and matching
         const localUser = db.select().from(users).where(eq(users.email, email)).get();
         expect(typeof cookies.get('session_id')).toBe('string');
         expect(await validateSession(cookies.get('session_id')!)).toBe(localUser!.id);
+        expect(localUser!.username).not.toBe(takenUsername);
       } else {
         expect(cookies.has('session_id')).toBe(false);
       }
@@ -107,6 +116,7 @@ test('generic login only issues a session for the configured issuer and matching
   } finally {
     providerFetch.mockRestore();
     db.delete(oidcConfig).where(eq(oidcConfig.id, configId)).run();
+    db.delete(users).where(eq(users.id, holderId)).run();
     const localUser = db.select().from(users).where(eq(users.email, email)).get();
     if (localUser) {
       db.delete(sessions).where(eq(sessions.userId, localUser.id)).run();
