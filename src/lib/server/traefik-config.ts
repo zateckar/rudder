@@ -17,6 +17,7 @@
 import { createHash } from 'node:crypto';
 import {
   generateTraefikLabelsForApp,
+  routeIdentifier,
   renderGlobalOidcConfig,
   usableTokenHeaders,
   usesGlobalOidc,
@@ -403,7 +404,9 @@ export function configForRouteGroups(
     // only ever describe a single backend; this is the part that makes
     // blue/green a change to this function rather than a container recreate.
     for (const entry of group.entries) {
-      const serviceName = entry.key ? `${group.routerBase}-${entry.key}` : group.routerBase;
+      // The same name the generator gave the service. Built independently it
+      // drifted from the generator, and a long application name then matched nothing.
+      const serviceName = routeIdentifier(group.routerBase, entry.key);
       const service = generated.http.services[serviceName];
       if (service?.loadBalancer) {
         service.loadBalancer.servers = entry.ports.map((port) => ({

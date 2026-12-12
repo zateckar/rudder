@@ -1,5 +1,4 @@
 import { ROUTE_ENTRYPOINTS } from '../deploy/plan';
-import { routerName } from '../domains';
 import type { RuntimePackage } from './worker-runtime-package';
 import { generateAppsecConfig } from '../appsec';
 import {
@@ -195,8 +194,21 @@ export function usableTokenHeaders(
  * `<app>-oidc` a per-application OIDC configuration generates: no application
  * name produces both, because that path always appends `-oidc` last.
  */
-export function appOidcMiddlewareName(appName: string): string {
-  return `${routerName(appName)}-oidc-tokens`;
+export function appOidcMiddlewareName(routerBase: string): string {
+  return `${safeRouterBase(routerBase)}-oidc-tokens`;
+}
+
+/**
+ * A router base cleaned for use in a Traefik label key, with no length limit.
+ *
+ * `toDnsLabel` also cuts at 63 characters, which is right for a hostname and
+ * wrong here: a router base carries an eight-character application id on the
+ * end, and cutting it merged two applications' routers. An identifier from
+ * `traefikRouterName` is already clean, so this leaves it unchanged; a raw
+ * application name still gets the same character cleanup.
+ */
+function safeRouterBase(value: string): string {
+  return value.toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '');
 }
 
 /**
@@ -690,13 +702,24 @@ export interface TraefikRoutePort {
   hostPort: number;
 }
 
-/** Router and service identifier for one route of `safeName`. */
-function routeIdentifier(safeName: string, key: string): string {
-  return key ? `${safeName}-${key}` : safeName;
+/**
+ * Router and service identifier for one route of a router base.
+ *
+ * Exported because the control plane's replica lookup in `traefik-config.ts` must
+ * name the same services this generator defines. Two copies of this rule is how
+ * replicas and extra ports silently stopped attaching for long application names.
+ */
+export function routeIdentifier(routerBase: string, key: string): string {
+  return key ? `${routerBase}-${key}` : routerBase;
 }
 
 export function generateTraefikLabelsForApp(
-  appName: string,
+  /**
+   * The router base: normally a `traefikRouterName` identifier. It is cleaned for
+   * label keys but never cut to 63 characters, which would remove the application
+   * id from the end of a long one (see `safeRouterBase`).
+   */
+  routerBase: string,
   domain: string,
   /**
    * A bare host port is the 443 route and nothing else — the shape every caller
@@ -708,7 +731,7 @@ export function generateTraefikLabelsForApp(
   middlewareOpts?: AppMiddlewareOptions,
   globalOidcEnabled: boolean = false
 ): Record<string, string> {
-  const safeName = routerName(appName);
+  const safeName = safeRouterBase(routerBase);
   const routes: readonly TraefikRoutePort[] =
     typeof targetPort === 'number'
       ? [{ key: '', entryPoint: ROUTE_ENTRYPOINTS[0], hostPort: targetPort }]

@@ -9,6 +9,7 @@ import {
   tokenForwardingApps,
 } from './traefik-config';
 import { generateTraefikLabelsForApp } from './provisioning';
+import { traefikRouterName } from './domains';
 import { encryptField } from './encryption';
 
 /**
@@ -245,6 +246,71 @@ describe('containerRoutes', () => {
     expect(containerRoutes({ routes, exposedPort: 31000 })).toEqual([
       { entryPoint: 'websecure', hostPort: 31000 },
     ]);
+  });
+});
+
+describe('long application names', () => {
+  // A router base is the application's name plus eight hex digits of its id, so
+  // a 60-character name gives a 69-character identifier. Anything that normalised
+  // it again cut at 63 characters, which removed the id: two applications with
+  // long names then shared a router, and replicas were attached under a service
+  // name the lookup did not use.
+  const LONG = 'a'.repeat(60);
+  const APP = 'abcdef1234567890';
+  const OTHER_APP = 'fedcba0987654321';
+  const base = traefikRouterName(APP, LONG);
+
+  test('the identifier keeps the application id', () => {
+    expect(base.length).toBe(69);
+    expect(base.endsWith('-abcdef12')).toBe(true);
+  });
+
+  test('the generator names its routers and services with the full identifier', () => {
+    const labels = generateTraefikLabelsForApp(base, 'app.example.com', [
+      { key: '', entryPoint: 'websecure', hostPort: 31000 },
+      { key: 'p1', entryPoint: 'websecure-1', hostPort: 31001 },
+    ]);
+    expect(labels[`traefik.http.routers.${base}-secure.service`]).toBe(base);
+    expect(labels[`traefik.http.services.${base}.loadbalancer.server.url`]).toBe('http://127.0.0.1:31000');
+    expect(labels[`traefik.http.services.${base}-p1.loadbalancer.server.url`]).toBe('http://127.0.0.1:31001');
+  });
+
+  test('replicas attach to the services the generator defined', () => {
+    const doc = configForRouteGroups(
+      [
+        {
+          routerBase: base,
+          domain: 'app.example.com',
+          entries: [
+            { key: '', entryPoint: 'websecure', ports: [31000, 31010] },
+            { key: 'p1', entryPoint: 'websecure-1', ports: [31001, 31011] },
+          ],
+        },
+      ],
+      false,
+    );
+    expect(doc.http.services[base].loadBalancer.servers.map((s: any) => s.url)).toEqual([
+      'http://127.0.0.1:31000',
+      'http://127.0.0.1:31010',
+    ]);
+    expect(doc.http.services[`${base}-p1`].loadBalancer.servers.map((s: any) => s.url)).toEqual([
+      'http://127.0.0.1:31001',
+      'http://127.0.0.1:31011',
+    ]);
+  });
+
+  test('two applications with the same long name keep separate routers', () => {
+    const other = traefikRouterName(OTHER_APP, LONG);
+    expect(other).not.toBe(base);
+    const doc = configForRouteGroups(
+      [
+        { routerBase: base, domain: 'one.example.com', entries: [{ key: '', entryPoint: 'websecure', ports: [31000] }] },
+        { routerBase: other, domain: 'two.example.com', entries: [{ key: '', entryPoint: 'websecure', ports: [32000] }] },
+      ],
+      false,
+    );
+    expect(doc.http.services[base].loadBalancer.servers).toEqual([{ url: 'http://127.0.0.1:31000' }]);
+    expect(doc.http.services[other].loadBalancer.servers).toEqual([{ url: 'http://127.0.0.1:32000' }]);
   });
 });
 
