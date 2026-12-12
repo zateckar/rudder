@@ -1,0 +1,1 @@
+ALTER TABLE `applications` ADD `scale_to_zero_idle_minutes` integer;

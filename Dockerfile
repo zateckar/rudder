@@ -1,3 +1,17 @@
+# Worker architecture is independent of the control-plane image architecture.
+FROM --platform=$BUILDPLATFORM golang:1.27.4-alpine AS worker-build
+WORKDIR /worker
+COPY worker/ ./
+RUN set -eu; \
+    for arch in amd64 arm64; do \
+      mkdir -p "/out/$arch"; \
+      for binary in rudder-app-proxy rudder-app-runtime; do \
+        CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath -buildvcs=false -ldflags="-s -w" \
+          -o "/out/$arch/$binary" "./cmd/$binary"; \
+      done; \
+      tar -czf "/out/$arch.tar.gz" -C "/out/$arch" rudder-app-proxy rudder-app-runtime; \
+    done
+
 # ── Build stage ──────────────────────────────────────────────────────────────
 FROM oven/bun:1-alpine AS builder
 
@@ -48,6 +62,7 @@ COPY --from=builder --chown=rudder:rudder /app/server.js ./
 # which is a runtime dependency and survives the production prune above;
 # drizzle-kit, which generates them, is still dev-only and still absent.
 COPY --from=builder --chown=rudder:rudder /app/drizzle ./drizzle
+COPY --from=worker-build /out/amd64.tar.gz /out/arm64.tar.gz ./worker-assets/
 
 # Create data directory for SQLite database
 RUN mkdir -p /app/data && chown rudder:rudder /app/data

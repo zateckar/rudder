@@ -13,6 +13,7 @@ import { InvalidAppOidcConfig, normalizeTokenHeader, parseAppOidcConfig, tokenHe
 import { DEFAULT_HEALTH_TIMEOUT_S } from '#lib/server/generations.ts';
 import { imageReferenceError } from '#lib/server/image-reference.ts';
 import { IMAGE_UPDATE_INTERVAL_ERROR, parseImageUpdateFormSettings } from '#lib/image-update-settings.ts';
+import { SCALE_TO_ZERO_SETTINGS_ERROR, parseScaleToZeroFormSettings } from '#lib/scale-to-zero-policy.ts';
 import { decryptField, encryptField } from '#lib/server/encryption.ts';
 import {
   EXPOSED_PORTS_ERROR,
@@ -151,6 +152,12 @@ export const actions = {
     const formData = await request.formData();
     const imageUpdateSettings = parseImageUpdateFormSettings(formData, app);
     if (!imageUpdateSettings) return fail(400, { error: IMAGE_UPDATE_INTERVAL_ERROR });
+    const scaleToZeroSettings = parseScaleToZeroFormSettings(formData);
+    if (!scaleToZeroSettings) return fail(400, { error: SCALE_TO_ZERO_SETTINGS_ERROR });
+    const requestedIdleMinutes = scaleToZeroSettings.scaleToZeroIdleMinutes;
+    const previousIdleMinutes = formData.get('previousScaleToZeroIdleMinutes');
+    const scaleToZeroChanged = requestedIdleMinutes !== undefined &&
+      previousIdleMinutes !== String(requestedIdleMinutes ?? '');
 
     const name = formData.get('name')?.toString();
     const workerId = formData.get('workerId')?.toString();
@@ -353,11 +360,18 @@ export const actions = {
     }
 
     let networkPolicyConflict = false;
+    let scaleToZeroConflict = false;
     const reservationConflict = await withApplicationDomainWrite({
       ...app, name, workerId, domain, manifest, environment, restartPolicy,
       healthcheck, exposedPorts: serializeExposedPorts(exposedPorts),
     }, async () => db.transaction((tx) => {
     const current = tx.select().from(applications).where(eq(applications.id, params.id)).get();
+    if (current && scaleToZeroChanged && previousIdleMinutes !== null &&
+        previousIdleMinutes !== String(current.scaleToZeroIdleMinutes ?? '') &&
+        requestedIdleMinutes !== current.scaleToZeroIdleMinutes) {
+      scaleToZeroConflict = true;
+      return;
+    }
     if (current && workerId !== current.workerId && (current.adminNetworkPolicy || current.teamNetworkPolicy)) {
       const target = tx.select({ mode: workers.routingMode }).from(workers).where(eq(workers.id, workerId)).get();
       if (target?.mode !== 'http') {
@@ -395,6 +409,7 @@ export const actions = {
         healthcheck,
         healthTimeoutSeconds,
         retainPreviousMinutes,
+        ...(scaleToZeroChanged ? scaleToZeroSettings : {}),
         gitRepo: gitRepo || null,
         gitBranch: gitBranch || null,
         gitDockerfile: gitDockerfile || null,
@@ -403,6 +418,9 @@ export const actions = {
       .where(eq(applications.id, params.id)).run();
     }));
     if (networkPolicyConflict) return fail(409, { error: CONTROL_PLANE_ROUTING_REQUIRED });
+    if (scaleToZeroConflict) {
+      return fail(409, { error: 'Scale-to-zero settings changed while you were editing. Reload the page and try again.' });
+    }
     if (reservationConflict) return fail(400, { error: reservationConflict });
 
     throw redirect(303, `/applications/${params.id}`);

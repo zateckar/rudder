@@ -205,7 +205,10 @@ describe('token header names', () => {
   test('refuses to overwrite a header the proxy sets itself', () => {
     // The identity headers are set by the same middleware and the later
     // definition would win, replacing a username with a JWT.
-    for (const reserved of ['X-Forwarded-User', 'x-forwarded-email', 'X-Forwarded-For', 'Host', 'Cookie']) {
+    for (const reserved of [
+      'X-Forwarded-User', 'x-forwarded-email', 'X-Forwarded-For', 'Host', 'Cookie',
+      'X-Rudder-Route', 'x-rudder-wake-status',
+    ]) {
       expect(tokenHeadersError(reserved, null)).not.toBeNull();
       expect(tokenHeadersError(null, reserved)).not.toBeNull();
     }

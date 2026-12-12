@@ -4,6 +4,7 @@ import { workers } from '#lib/db/schema.ts';
 import { eq } from 'drizzle-orm';
 import { executeSSHCommand, testSSHConnection } from '#lib/server/ssh.ts';
 import { generateProvisioningScript, type ProvisioningOptions } from '#lib/server/provisioning/index.ts';
+import { readRuntimePackages } from '#lib/server/provisioning/worker-runtime-package.ts';
 import { routeGroupsForWorker, tokenForwardingApps } from '#lib/server/traefik-config.ts';
 import { env } from '#lib/server/env.ts';
 import { randomBytes } from 'crypto';
@@ -312,6 +313,7 @@ export const POST: RequestHandler = route(async (event) => {
             routingConfig,
             workerToken,
             appsecConfig,
+            runtimePackages: await readRuntimePackages(),
             applyUpdates,
           });
           

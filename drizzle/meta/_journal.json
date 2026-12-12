@@ -64,6 +64,20 @@
       "when": 1795726389389,
       "tag": "0008_network_access",
       "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "6",
+      "when": 1795793110233,
+      "tag": "0009_scale_to_zero_policy",
+      "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "6",
+      "when": 1795793162152,
+      "tag": "0010_scale_to_zero_runtime",
+      "breakpoints": true
     }
   ]
 }

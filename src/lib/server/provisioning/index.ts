@@ -1,5 +1,6 @@
 import { ROUTE_ENTRYPOINTS } from '../deploy/plan';
 import { routerName } from '../domains';
+import type { RuntimePackages } from './worker-runtime-package';
 import { generateAppsecConfig } from '../appsec';
 import {
   FORWARDED_IDENTITY_HEADERS,
@@ -354,6 +355,7 @@ export function renderGlobalOidcConfig(
 }
 
 export interface ProvisioningOptions {
+  runtimePackages?: RuntimePackages;
   baseDomain?: string;
   bouncerKey?: string;
   oidcConfig?: GlobalOidcConfig;
@@ -443,6 +445,7 @@ export function generateProvisioningScript(
     routingConfig,
     workerToken,
     appsecConfig,
+    runtimePackages,
     applyUpdates = true,
   } = options;
   const bouncerKey = bouncerKeyParam || '';
@@ -494,6 +497,10 @@ export function generateProvisioningScript(
 
   // Build provision.sh placeholder map
   const provisionVars: Record<string, string> = {
+    APP_RUNTIME_AMD64_SHA256: runtimePackages?.amd64.sha256 ?? '',
+    APP_RUNTIME_AMD64_B64: runtimePackages?.amd64.base64 ?? '',
+    APP_RUNTIME_ARM64_SHA256: runtimePackages?.arm64.sha256 ?? '',
+    APP_RUNTIME_ARM64_B64: runtimePackages?.arm64.base64 ?? '',
     WORKER_NAME: workerName,
     BOUNCER_KEY: bouncerKey,
     BASE_DOMAIN: baseDomain || '',

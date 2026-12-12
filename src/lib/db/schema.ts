@@ -255,6 +255,8 @@ export const applications = sqliteTable('applications', {
    * of every deploy before this setting existed.
    */
   retainPreviousMinutes: integer('retain_previous_minutes').notNull().default(0),
+  /** Requested idle timeout in minutes. Null leaves scale-to-zero off. */
+  scaleToZeroIdleMinutes: integer('scale_to_zero_idle_minutes'),
   /** Opt-in checks follow configured image tags and deploy changed digests. */
   autoUpdateEnabled: integer('auto_update_enabled', { mode: 'boolean' }).notNull().default(false),
   autoUpdateIntervalMinutes: integer('auto_update_interval_minutes').notNull().default(60),
@@ -625,6 +627,30 @@ export const deployments = sqliteTable('deployments', {
   // deployment version is computed on every deploy.
   index('deployments_app_version_idx').on(t.applicationId, sql`version DESC`),
 ]);
+
+/** Private runtime coordination rows. Application and worker reads do not include them. */
+export const applicationScaleGenerations = sqliteTable('application_scale_generations', {
+  id: text('id').primaryKey().notNull(),
+  applicationId: text('application_id').notNull().references(() => applications.id, { onDelete: 'cascade' }),
+  workerId: text('worker_id').notNull().references(() => workers.id, { onDelete: 'cascade' }),
+  members: text('members', { mode: 'json' }).$type<string[]>().notNull(),
+  phase: text('phase', { enum: ['warm', 'stopping', 'sleeping', 'starting', 'failed'] }).notNull().default('warm'),
+  revision: integer('revision').notNull().default(0),
+  armedBundle: text('armed_bundle'),
+  proxySession: text('proxy_session'),
+  operationId: text('operation_id'),
+}, (t) => [index('application_scale_generations_application_idx').on(t.applicationId)]);
+
+export const applicationScaleOperations = sqliteTable('application_scale_operations', {
+  id: text('id').primaryKey().notNull(),
+  generationId: text('generation_id').notNull().references(() => applicationScaleGenerations.id, { onDelete: 'cascade' }),
+  revision: integer('revision').notNull(),
+  proxySession: text('proxy_session').notNull(),
+  action: text('action', { enum: ['sleep', 'wake'] }).notNull(),
+  state: text('state', { enum: ['accepted', 'claimed', 'completed', 'failed'] }).notNull().default('accepted'),
+  createdAt: integer('created_at', { mode: 'timestamp_ms' }).notNull(),
+  finishedAt: integer('finished_at', { mode: 'timestamp_ms' }),
+}, (t) => [uniqueIndex('application_scale_operations_revision_idx').on(t.generationId, t.revision)]);
 
 export const applicationOperations = sqliteTable('application_operations', {
   id: text('id').primaryKey(),

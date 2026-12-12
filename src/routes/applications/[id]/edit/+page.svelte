@@ -7,6 +7,7 @@
   import VolumeMountEditor from '#lib/components/form/VolumeMountEditor.svelte';
   import ImageUpdateSettings from '#lib/components/form/ImageUpdateSettings.svelte';
   import { DEFAULT_IMAGE_UPDATE_INTERVAL_MINUTES } from '#lib/image-update-settings.ts';
+  import { DEFAULT_SCALE_TO_ZERO_IDLE_MINUTES, MAX_SCALE_TO_ZERO_IDLE_MINUTES } from '#lib/scale-to-zero-policy.ts';
   import type { EnvVar, PortMapping, VolumeMount } from '#lib/components/form/types.ts';
 
   let { data, form } = $props();
@@ -588,6 +589,43 @@
           </p>
         </div>
       </div>
+    </div>
+
+    <div class="form-section">
+      <h2>Scale to Zero</h2>
+      <p class="help-text" id="scale-to-zero-help">
+        Request that this app stop after a period without routed traffic and start on the next request.
+        Activation requires a compatible worker using control-plane routing.
+      </p>
+      <input
+        type="hidden"
+        name="previousScaleToZeroIdleMinutes"
+        value={app.scaleToZeroIdleMinutes ?? ''}
+      />
+      <div class="form-row">
+        <div class="form-group">
+          <label for="scaleToZeroEnabled">Automatic idle stop</label>
+          <select id="scaleToZeroEnabled" name="scaleToZeroEnabled" aria-describedby="scale-to-zero-help">
+            <option value="false" selected={app.scaleToZeroIdleMinutes === null}>Off</option>
+            <option value="true" selected={app.scaleToZeroIdleMinutes !== null}>On</option>
+          </select>
+        </div>
+        <div class="form-group">
+          <label for="scaleToZeroIdleMinutes">Idle timeout (minutes)</label>
+          <input
+            type="number"
+            id="scaleToZeroIdleMinutes"
+            name="scaleToZeroIdleMinutes"
+            min="1"
+            max={MAX_SCALE_TO_ZERO_IDLE_MINUTES}
+            step="1"
+            value={app.scaleToZeroIdleMinutes ?? DEFAULT_SCALE_TO_ZERO_IDLE_MINUTES}
+          />
+        </div>
+      </div>
+      {#if app.scaleToZeroIdleMinutes !== null}
+        <p class="help-text"><strong>Pending worker activation.</strong> Your requested timeout has been saved.</p>
+      {/if}
     </div>
 
     <!-- ── Security & Access Control (all app types) ──────────── -->

@@ -11,6 +11,7 @@ node_modules
 .vercel
 .netlify
 .wrangler
+build/
 
 # Development files
 .vscode
@@ -40,6 +41,8 @@ coverage/
 test-results/
 playwright-report/
 *.lcov
+tmp/
+worker-assets/
 
 # OS files
 .DS_Store

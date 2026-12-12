@@ -57,6 +57,57 @@ export OS
 
 # ── Step functions ──────────────────────────────────────────────────────
 
+step_app_runtime_package() (
+  local arch expected release staging directory=/usr/local/lib/rudder/app-runtime
+  case "$(uname -m)" in
+    x86_64) arch=amd64; expected="{{APP_RUNTIME_AMD64_SHA256}}" ;;
+    aarch64|arm64) arch=arm64; expected="{{APP_RUNTIME_ARM64_SHA256}}" ;;
+    *) echo "App runtime is unavailable on this worker architecture"; return 0 ;;
+  esac
+  if [ -z "$expected" ]; then
+    echo "This Rudder build has no app runtime package"
+    return 0
+  fi
+  [[ "$expected" =~ ^[a-f0-9]{64}$ ]] || return 1
+  install -d -m 0755 "$directory" || return 1
+  staging=$(mktemp -d "$directory/.install.XXXXXXXX") || return 1
+  trap 'if [ -n "$staging" ]; then rm -r -- "$staging"; fi' EXIT
+  if [ "$arch" = amd64 ]; then
+    base64 -d > "$staging/package.tar.gz" <<'RUDDER_RUNTIME_AMD64' || return 1
+{{APP_RUNTIME_AMD64_B64}}
+RUDDER_RUNTIME_AMD64
+  else
+    base64 -d > "$staging/package.tar.gz" <<'RUDDER_RUNTIME_ARM64' || return 1
+{{APP_RUNTIME_ARM64_B64}}
+RUDDER_RUNTIME_ARM64
+  fi
+  (
+    cd "$staging" &&
+    printf '%s  package.tar.gz\n' "$expected" | sha256sum --check --status &&
+    mkdir release &&
+    tar --extract --gzip --no-same-owner --no-same-permissions --file package.tar.gz --directory release \
+      rudder-app-proxy rudder-app-runtime
+  ) || return 1
+  local binary
+  for binary in rudder-app-proxy rudder-app-runtime; do
+    [ -f "$staging/release/$binary" ] && [ ! -L "$staging/release/$binary" ] || return 1
+    chmod 0755 "$staging/release/$binary" || return 1
+    [ "$("$staging/release/$binary" protocol-version)" = 1 ] || return 1
+  done
+  release="$directory/$expected"
+  if [ -d "$release" ]; then
+    for binary in rudder-app-proxy rudder-app-runtime; do
+      cmp -s "$staging/release/$binary" "$release/$binary" || return 1
+    done
+  else
+    chmod 0755 "$staging/release" && mv -T "$staging/release" "$release" || return 1
+  fi
+  ln -s "$expected" "$staging/current" && mv -Tf "$staging/current" "$directory/current" || return 1
+  echo "Installed Rudder app runtime package for $arch"
+)
+
+soft_step app-runtime-package step_app_runtime_package
+
 step_updates() {
   echo "--- 0. Host package updates ---"
   if [ "$OS" != "debian" ]; then

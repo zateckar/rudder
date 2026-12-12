@@ -116,6 +116,8 @@ const RESERVED_TOKEN_HEADERS = new Set(
     'X-Forwarded-Method',
     'X-Forwarded-Server',
     'X-Real-Ip',
+    'X-Rudder-Route',
+    'X-Rudder-Wake-Status',
   ].map((h) => h.toLowerCase()),
 );
 

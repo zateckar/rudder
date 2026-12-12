@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  <title>{{if .Handle}}Starting application{{else}}Application temporarily unavailable{{end}}</title>
+  <style nonce="{{.Nonce}}">
+    :root { color-scheme: light dark; --page: #f7f7f0; --ink: #202720; --muted: #505b50; --rule: #bbc6b5; --accent: #276044; }
+    * { box-sizing: border-box; }
+    body { margin: 0; display: grid; align-items: center; min-height: 100vh; padding: 2rem; background: var(--page); color: var(--ink); font: 1rem/1.55 Verdana, sans-serif; }
+    main { width: min(100%, 33rem); margin: auto; padding-block: 2rem; border-top: 1px solid var(--rule); }
+    .progress { width: min(9rem, 100%); height: 4px; background: var(--rule); overflow: hidden; }
+    .progress::after { content: ''; display: block; width: 40%; height: 100%; background: var(--accent); animation: wait 1.6s ease-in-out infinite alternate; }
+    @keyframes wait { to { transform: translateX(150%); } }
+    h1 { margin: 1.25rem 0 .6rem; font: 400 clamp(2rem, 7vw, 3.15rem)/1.13 Georgia, serif; letter-spacing: -.035em; }
+    p { margin: 0 0 1.35rem; color: var(--muted); }
+    button { padding: .55rem 1rem; min-height: 44px; font: inherit; color: var(--accent); background: transparent; border: 1px solid currentColor; border-radius: 4px; cursor: pointer; }
+    a { color: var(--accent); }
+    @media (prefers-color-scheme: dark) { :root { --page: #171e19; --ink: #edf3e8; --muted: #bac9bb; --rule: #495b4d; --accent: #99d5ad; } }
+    @media (prefers-reduced-motion: reduce) { .progress::after { animation: none; } }
+  </style>
+</head>
+<body>
+  <main id="status" data-operation="{{.Handle}}">
+    {{if .Handle}}<div id="progress" class="progress" aria-hidden="true"></div>{{end}}
+    <h1 id="heading">{{if .Handle}}Starting application{{else}}Application temporarily unavailable{{end}}</h1>
+    <p id="detail" role="status">{{if .Handle}}This page will open when the application is ready.{{else}}Try again in a few seconds.{{end}}</p>
+    <button id="retry" type="button">Retry</button>
+    <noscript><p><a href="">Reload this page</a> to continue.</p></noscript>
+  </main>
+  <script nonce="{{.Nonce}}">
+    const retry = document.getElementById('retry');
+    retry.addEventListener('click', () => window.location.reload());
+    const operation = document.getElementById('status').dataset.operation;
+    if (operation) {
+      const deadline = performance.now() + 180000;
+      const reportRetry = (message) => {
+        document.getElementById('progress').hidden = true;
+        document.getElementById('heading').textContent = 'Application temporarily unavailable';
+        document.getElementById('detail').textContent = message;
+      };
+      const poll = async () => {
+        const timeLeft = deadline - performance.now();
+        if (timeLeft <= 0) {
+          reportRetry('The application is taking longer to start. Try again.');
+          return;
+        }
+        const request = new AbortController();
+        const timeout = window.setTimeout(() => request.abort(), Math.min(timeLeft, 10000));
+        try {
+          const result = await fetch(window.location.href, {
+            headers: { 'X-Rudder-Wake-Status': operation, Accept: 'application/json' },
+            credentials: 'same-origin', cache: 'no-store', redirect: 'manual', signal: request.signal
+          });
+          const current = result.headers.get('X-Rudder-Wake-Result') === operation;
+          if (result.status === 204 && current) {
+            window.location.reload();
+            return;
+          }
+          if (result.type === 'opaqueredirect' || result.status === 401 || result.status === 403) {
+            reportRetry('Open the page again to continue through sign-in.');
+            retry.textContent = 'Continue to sign-in';
+            return;
+          }
+          if ((result.status !== 202 || !current) && result.status !== 429) {
+            reportRetry('The application did not start. Try again.');
+            return;
+          }
+          const retryAfter = result.headers.get('Retry-After');
+          let delay = 1000;
+          if (retryAfter && /^\d+$/.test(retryAfter)) delay = Math.max(delay, Number(retryAfter) * 1000);
+          else if (retryAfter) delay = Math.max(delay, Date.parse(retryAfter) - Date.now() || 0);
+          window.setTimeout(poll, Math.min(deadline - performance.now(), delay + Math.random() * 300));
+        } catch {
+          reportRetry('The application status could not be checked. Try again.');
+        } finally {
+          window.clearTimeout(timeout);
+        }
+      };
+      window.setTimeout(poll, 700 + Math.random() * 300);
+    }
+  </script>
+</body>
+</html>
