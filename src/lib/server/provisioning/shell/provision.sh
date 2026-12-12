@@ -819,24 +819,15 @@ RWEOF
   umask 022
 fi
 
-if [ -n "{{CONFIG_ENDPOINT}}" ]; then
+if [ -n "{{CONFIG_ENV_B64}}" ]; then
   # The token is a bearer credential for an endpoint that describes every route
   # on this worker, so the file it lives in is never world-readable.
+  #
+  # Written from base64, not a heredoc: an unquoted heredoc would expand `$`,
+  # backticks and `\` in the proxy credentials here, as root. The file is rewritten
+  # whole on every run, so clearing the credentials in Rudder removes them.
   umask 077
-  cat > /etc/rudder/traefik-config.env <<RCEOF
-CONFIG_ENDPOINT={{CONFIG_ENDPOINT}}
-CONFIG_TOKEN={{CONFIG_TOKEN}}
-RCEOF
-  # Only written when configured, so clearing the credentials in Rudder and
-  # re-provisioning actually removes them from the worker — the file is
-  # rewritten whole on every run, and the fetch script treats absence as "no
-  # proxy authentication" rather than "empty username".
-  if [ -n "{{CONFIG_BASIC_USER}}" ]; then
-    cat >> /etc/rudder/traefik-config.env <<RCBEOF
-CONFIG_BASIC_USER={{CONFIG_BASIC_USER}}
-CONFIG_BASIC_PASS={{CONFIG_BASIC_PASS}}
-RCBEOF
-  fi
+  echo "{{CONFIG_ENV_B64}}" | base64 -d > /etc/rudder/traefik-config.env
   chmod 600 /etc/rudder/traefik-config.env
   umask 022
 
@@ -853,7 +844,7 @@ RCBEOF
   if /usr/local/bin/rudder-traefik-config.sh; then
     echo "Routing configuration fetched from control plane"
   else
-    echo "WARNING: could not fetch routing configuration from {{CONFIG_ENDPOINT}}"
+    echo "WARNING: could not fetch routing configuration from the control plane"
     echo "WARNING: the worker will retry every 10s; applications stay on their"
     echo "WARNING: existing routes until the fetch succeeds."
   fi
@@ -883,18 +874,10 @@ echo "{{APPSEC_CONFIG_SERVICE_B64}}" | base64 -d > /etc/systemd/system/rudder-ap
 echo "{{APPSEC_CONFIG_TIMER_B64}}" | base64 -d > /etc/systemd/system/rudder-appsec-config.timer
 systemctl daemon-reload
 
-if [ -n "{{APPSEC_ENDPOINT}}" ]; then
+if [ -n "{{APPSEC_ENV_B64}}" ]; then
+  # Base64 for the same reason as traefik-config.env above.
   umask 077
-  cat > /etc/rudder/appsec-config.env <<RAEOF
-APPSEC_ENDPOINT={{APPSEC_ENDPOINT}}
-APPSEC_TOKEN={{APPSEC_TOKEN}}
-RAEOF
-  if [ -n "{{APPSEC_BASIC_USER}}" ]; then
-    cat >> /etc/rudder/appsec-config.env <<RABEOF
-APPSEC_BASIC_USER={{APPSEC_BASIC_USER}}
-APPSEC_BASIC_PASS={{APPSEC_BASIC_PASS}}
-RABEOF
-  fi
+  echo "{{APPSEC_ENV_B64}}" | base64 -d > /etc/rudder/appsec-config.env
   chmod 600 /etc/rudder/appsec-config.env
   umask 022
 
@@ -906,7 +889,7 @@ RABEOF
   if /usr/local/bin/rudder-appsec-config.sh; then
     echo "AppSec exclusions fetched from control plane"
   else
-    echo "WARNING: could not fetch AppSec exclusions from {{APPSEC_ENDPOINT}}"
+    echo "WARNING: could not fetch AppSec exclusions from the control plane"
     echo "WARNING: the worker will retry every minute; until it succeeds the"
     echo "WARNING: full ruleset applies to every application."
   fi

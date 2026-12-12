@@ -93,6 +93,19 @@ function shellQuote(value: string): string {
 }
 
 /**
+ * The contents of a sourced `KEY='value'` file, base64-encoded for the script.
+ *
+ * The script writes these with `echo "<base64>" | base64 -d` rather than a
+ * heredoc. An unquoted heredoc expands `$`, backticks and `\` on the worker, as
+ * root, at write time: a proxy password of `pa$$w0rd` was silently corrupted and
+ * `$(…)` in one ran. Base64 has no shell metacharacters, so nothing in the value
+ * is interpreted until the file is sourced, where it is quoted.
+ */
+function sourcedEnvBase64(entries: ReadonlyArray<readonly [string, string]>): string {
+  return toBase64(entries.map(([key, value]) => `${key}=${shellQuote(value)}\n`).join(''));
+}
+
+/**
  * Container images this control plane installs on a worker.
  *
  * Pinned rather than `latest`: provisioning pulls unconditionally, so a
@@ -506,15 +519,34 @@ export function generateProvisioningScript(
     BOUNCER_KEY: bouncerKey,
     BASE_DOMAIN: baseDomain || '',
     SSH_PORT: String(sshPort && sshPort > 0 ? sshPort : 22),
-    CONFIG_ENDPOINT: routingConfig?.endpoint ?? '',
-    CONFIG_TOKEN: routingConfig?.token ?? '',
-    // Quoted, unlike the generated values above: these are operator input.
-    CONFIG_BASIC_USER: routingConfig?.basicUser ? shellQuote(routingConfig.basicUser) : '',
-    CONFIG_BASIC_PASS: routingConfig?.basicPassword ? shellQuote(routingConfig.basicPassword) : '',
-    APPSEC_ENDPOINT: appsecConfig?.endpoint ?? '',
-    APPSEC_TOKEN: appsecConfig?.token ?? '',
-    APPSEC_BASIC_USER: appsecConfig?.basicUser ? shellQuote(appsecConfig.basicUser) : '',
-    APPSEC_BASIC_PASS: appsecConfig?.basicPassword ? shellQuote(appsecConfig.basicPassword) : '',
+    // Empty when the worker has no routing endpoint, which makes the script skip
+    // the file. Only the blob is spliced into the script, never the values.
+    CONFIG_ENV_B64: routingConfig?.endpoint
+      ? sourcedEnvBase64([
+          ['CONFIG_ENDPOINT', routingConfig.endpoint],
+          ['CONFIG_TOKEN', routingConfig.token],
+          // Present only when configured, so clearing the credentials in Rudder
+          // and re-provisioning removes them from the worker.
+          ...(routingConfig.basicUser
+            ? [
+                ['CONFIG_BASIC_USER', routingConfig.basicUser],
+                ['CONFIG_BASIC_PASS', routingConfig.basicPassword ?? ''],
+              ] as const
+            : []),
+        ])
+      : '',
+    APPSEC_ENV_B64: appsecConfig?.endpoint
+      ? sourcedEnvBase64([
+          ['APPSEC_ENDPOINT', appsecConfig.endpoint],
+          ['APPSEC_TOKEN', appsecConfig.token],
+          ...(appsecConfig.basicUser
+            ? [
+                ['APPSEC_BASIC_USER', appsecConfig.basicUser],
+                ['APPSEC_BASIC_PASS', appsecConfig.basicPassword ?? ''],
+              ] as const
+            : []),
+        ])
+      : '',
     WORKER_TOKEN: workerToken ?? '',
     APPLY_UPDATES: applyUpdates ? '1' : '0',
     TRAEFIK_IMAGE_VERSION: PLATFORM_IMAGES.traefik.version,

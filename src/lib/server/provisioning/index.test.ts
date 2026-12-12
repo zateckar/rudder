@@ -730,7 +730,11 @@ describe('generateProvisioningScript', () => {
       });
 
       expect(http).toContain('WORKER_TOKEN=deadbeef');
-      expect(http).toContain('CONFIG_TOKEN=deadbeef');
+      const env = Buffer.from(
+        http.match(/echo "([^"]*)" \| base64 -d > \/etc\/rudder\/traefik-config\.env/)![1],
+        'base64',
+      ).toString();
+      expect(env).toContain("CONFIG_TOKEN='deadbeef'");
     });
 
     test('is kept out of a world-readable file', () => {
@@ -751,10 +755,17 @@ describe('generateProvisioningScript', () => {
         },
       });
 
+    /** The traefik-config.env the script writes, decoded. */
+    const fetchEnv = (source: string) =>
+      Buffer.from(
+        source.match(/echo "([^"]*)" \| base64 -d > \/etc\/rudder\/traefik-config\.env/)![1],
+        'base64',
+      ).toString();
+
     test('are written to the fetch environment when configured', () => {
-      const script = withBasic('proxyuser', 'proxypass');
-      expect(script).toContain("CONFIG_BASIC_USER='proxyuser'");
-      expect(script).toContain("CONFIG_BASIC_PASS='proxypass'");
+      const env = fetchEnv(withBasic('proxyuser', 'proxypass'));
+      expect(env).toContain("CONFIG_BASIC_USER='proxyuser'");
+      expect(env).toContain("CONFIG_BASIC_PASS='proxypass'");
     });
 
     test('are shell-quoted, because the file they land in is sourced', () => {
@@ -762,22 +773,34 @@ describe('generateProvisioningScript', () => {
       // traefik-config.env; `. "$ENV_FILE"` then fails and the worker stops
       // fetching entirely, for a reason that shows up nowhere near the field
       // it was typed into.
-      const script = withBasic('user2', 'pa"ss\\word');
-      expect(script).toContain(`CONFIG_BASIC_PASS='pa"ss\\word'`);
+      const env = fetchEnv(withBasic('user2', 'pa"ss\\word'));
+      expect(env).toContain(`CONFIG_BASIC_PASS='pa"ss\\word'`);
     });
 
     test('a single quote in the password is escaped, not terminated', () => {
-      const script = withBasic('user2', "it's");
-      expect(script).toContain(`CONFIG_BASIC_PASS='it'\\''s'`);
+      const env = fetchEnv(withBasic('user2', "it's"));
+      expect(env).toContain(`CONFIG_BASIC_PASS='it'\\''s'`);
+    });
+
+    test('never reach the script as shell text, so nothing in them is expanded on the worker', () => {
+      // An unquoted heredoc used to expand these as root at write time: `$$`
+      // corrupted the password and `$(...)` ran. Base64 means the script text
+      // carries none of the raw characters at all.
+      const script = withBasic('user$(id)', 'pa$$w0rd `id` \\x');
+      expect(script).not.toContain('pa$$w0rd');
+      expect(script).not.toContain('$(id)');
+      const env = fetchEnv(script);
+      expect(env).toContain(`CONFIG_BASIC_PASS='pa$$w0rd \`id\` \\x'`);
+      expect(env).toContain(`CONFIG_BASIC_USER='user$(id)'`);
     });
 
     test('are absent entirely when not configured', () => {
       // Not "written as empty": the fetch script branches on the username being
       // set, and an empty one would send `Authorization: Basic :` instead of the
       // bearer token — turning a working worker into a 401.
-      const script = withBasic(null, null);
-      expect(script).not.toContain('CONFIG_BASIC_USER=proxyuser');
-      expect(script).toContain('if [ -n "" ]; then');
+      const env = fetchEnv(withBasic(null, null));
+      expect(env).not.toContain('CONFIG_BASIC_USER');
+      expect(env).toContain('CONFIG_TOKEN=');
     });
 
     test('land in the same 600 file as the token', () => {
@@ -889,7 +912,11 @@ describe('generateProvisioningScript', () => {
       });
       expect(labels).not.toContain('CONFIG_ENDPOINT=https');
       expect(labels).toContain('systemctl enable --now rudder-appsec-config.timer');
-      expect(labels).toContain('APPSEC_ENDPOINT=https://rudder.example.com/a');
+      const env = Buffer.from(
+        labels.match(/echo "([^"]*)" \| base64 -d > \/etc\/rudder\/appsec-config\.env/)![1],
+        'base64',
+      ).toString();
+      expect(env).toContain("APPSEC_ENDPOINT='https://rudder.example.com/a'");
     });
 
     test('the token it plants is not world-readable', () => {
