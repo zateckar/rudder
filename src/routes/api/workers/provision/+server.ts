@@ -14,6 +14,8 @@ import { parseJsonBody, schemas } from '#lib/server/validation.ts';
 import { requireAdminUser, route } from '#lib/server/auth.ts';
 import { encryptField, decryptField } from '#lib/server/encryption.ts';
 import { normalizeOidcSecret } from '#lib/server/oidc.ts';
+import { workerTargetError } from '#lib/server/ssh-target.ts';
+import { domainFormatError } from '#lib/server/domains.ts';
 import { redactProvisioningOutput } from '#lib/server/redaction.ts';
 import {
   checkPublicUrlReachable,
@@ -181,6 +183,15 @@ export const POST: RequestHandler = route(async (event) => {
             },
             { status: 400 },
           );
+        }
+
+        // The name and base domain are substituted into the script that runs on
+        // the worker as root. Rows written before the write-site validation
+        // existed can hold anything, so check them here as well — the same
+        // reasoning ssh.ts applies to the SSH target.
+        const fieldError = workerTargetError(worker) ?? domainFormatError(worker.baseDomain);
+        if (fieldError) {
+          return json({ error: `Worker cannot be provisioned: ${fieldError}` }, { status: 400 });
         }
 
         const privateKey = adHocKey;
