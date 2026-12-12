@@ -204,6 +204,8 @@ export function demultiplexExecStream(raw: Buffer): { stdout: string; stderr: st
 
 /** Prevents a hung request from blocking the metrics scheduler. */
 const REQUEST_TIMEOUT_MS = 30_000;
+/** Image pulls stream progress for minutes on a first pull of a large image. */
+const PULL_TIMEOUT_MS = 10 * 60_000;
 
 /**
  * Whether this failure is the connection dying rather than the worker refusing.
@@ -610,9 +612,13 @@ export class PodmanClient {
     };
   }
 
-  private async request<T>(path: string, options: RequestInit & { checkStreamErrors?: boolean } = {}): Promise<T> {
+  private async request<T>(
+    path: string,
+    options: RequestInit & { checkStreamErrors?: boolean; timeoutMs?: number } = {},
+  ): Promise<T> {
     const method = (options.method as string) || 'GET';
     const body = options.body as string | undefined;
+    const timeoutMs = options.timeoutMs ?? REQUEST_TIMEOUT_MS;
 
     const { module: reqModule, options: reqOptions } = this.plan(path, method, {
       headers: {
@@ -620,6 +626,7 @@ export class PodmanClient {
         ...(options.headers as Record<string, string> || {}),
         ...(body ? { 'Content-Length': Buffer.byteLength(body) } : {}),
       },
+      timeoutMs,
     });
 
     return new Promise<T>((resolve, reject) => {
@@ -671,7 +678,7 @@ export class PodmanClient {
       // *inactivity*: a worker dribbling one byte a second keeps resetting it.
       const absoluteTimeout = setTimeout(() => {
         req.destroy(new Error(`Podman API request absolute timeout: ${method} ${path}`));
-      }, REQUEST_TIMEOUT_MS);
+      }, timeoutMs);
 
       req.on('close', () => clearTimeout(absoluteTimeout));
 
@@ -1401,13 +1408,17 @@ export class PodmanClient {
     // A digest reference goes as fromImage + tag=sha256:… rather than one
     // combined string: `fromImage=repo@sha256:…` is accepted inconsistently,
     // and pulling by digest is the whole point of pinned deployments.
+    //
+    // The pull gets PULL_TIMEOUT_MS rather than the general request timeout: a
+    // first pull of a large image routinely outlasts 30 s, and a timeout here
+    // falls back to whatever stale copy the worker already has.
     const at = name.indexOf('@sha256:');
     if (at !== -1) {
       const repo = name.slice(0, at);
       const digest = name.slice(at + 1);
       await this.request(
         `/images/create?fromImage=${encodeURIComponent(repo)}&tag=${encodeURIComponent(digest)}`,
-        { method: 'POST', checkStreamErrors: true },
+        { method: 'POST', checkStreamErrors: true, timeoutMs: PULL_TIMEOUT_MS },
       );
       return;
     }
@@ -1416,6 +1427,7 @@ export class PodmanClient {
     await this.request('/images/create?fromImage=' + encodeURIComponent(imageName), {
       method: 'POST',
       checkStreamErrors: true,
+      timeoutMs: PULL_TIMEOUT_MS,
     });
   }
 

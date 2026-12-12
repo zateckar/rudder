@@ -231,6 +231,20 @@ describe('getContainerLogs bounds', () => {
 });
 
 describe('waiting on containers and uploads', () => {
+  test('a request takes its own deadline in place of the default', async () => {
+    // The default is 30 s, which is too short for a first image pull. A per-call
+    // deadline has to be honoured in both directions: this one is short, and
+    // expires well before the default would.
+    const request = (client as unknown as {
+      request: (path: string, options: { method: string; timeoutMs: number }) => Promise<unknown>;
+    }).request.bind(client);
+
+    const started = Date.now();
+    await expect(request('/containers/crowdsec/wait', { method: 'POST', timeoutMs: 100 }))
+      .rejects.toThrow(/timed out|absolute timeout/);
+    expect(Date.now() - started).toBeLessThan(5_000);
+  });
+
   test('gives up on a container that never exits', async () => {
     const started = Date.now();
     await expect(client.waitContainer('crowdsec', 100)).rejects.toThrow(/did not exit/);
