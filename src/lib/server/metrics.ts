@@ -54,7 +54,8 @@ const WORKER_CONCURRENCY = 8;
  */
 const STATS_CONCURRENCY = 4;
 
-async function getIntervalMs(): Promise<number> {
+/** The collection interval in ms. Exported so alert freshness follows the same setting. */
+export async function getIntervalMs(): Promise<number> {
   return (await numericSetting('metrics_interval_seconds', DEFAULT_INTERVAL_SECONDS, 10, 3600)) * 1000;
 }
 

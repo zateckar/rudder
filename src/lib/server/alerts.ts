@@ -10,13 +10,26 @@ import {
   notificationChannels,
   workerMetrics,
   containerMetrics,
+  containers,
+  workers,
 } from '#lib/db/schema.ts';
-import { eq, and, desc } from 'drizzle-orm';
+import { eq, and, desc, gte, inArray, isNotNull } from 'drizzle-orm';
 import { sendNotification } from './notifications';
 import { numericSetting } from './settings';
+import { getIntervalMs } from './metrics';
 
-/** Deduplication window: don't re-trigger the same rule within this period */
-const DEDUP_WINDOW_MS = 5 * 60 * 1000; // 5 minutes
+/**
+ * How long a rule stays quiet after it fires. While a fault persists, the rule
+ * re-notifies at this pace rather than on every evaluation cycle.
+ */
+const REPEAT_ALERT_INTERVAL_MS = 60 * 60 * 1000; // 1 hour
+
+/**
+ * A metric row older than this many collection intervals is not evidence of
+ * anything. A worker that drops off the network keeps its last row, and a rule
+ * reading it would fire on a value nobody has seen change since.
+ */
+const STALE_METRIC_INTERVALS = 3;
 
 /**
  * Evaluate all enabled alert rules.
@@ -33,9 +46,12 @@ export async function evaluateAlerts(): Promise<void> {
 
   if (rules.length === 0) return;
 
+  const intervalMs = await getIntervalMs().catch(() => 60_000);
+  const freshAfter = new Date(Date.now() - STALE_METRIC_INTERVALS * intervalMs);
+
   for (const rule of rules) {
     try {
-      await evaluateRule(rule);
+      await evaluateRule(rule, freshAfter);
     } catch (e) {
       console.error(`[alerts] Error evaluating rule "${rule.name}" (${rule.id}):`, e);
     }
@@ -54,7 +70,7 @@ export async function evaluateAlerts(): Promise<void> {
 // written, so its own timer costs nothing but a database read.
 //
 // Evaluating more often than metrics are collected is harmless: a rule that has
-// fired is suppressed for DEDUP_WINDOW_MS, and re-reading the same latest row
+// fired is suppressed for REPEAT_ALERT_INTERVAL_MS, and re-reading the same latest row
 // reaches the same verdict.
 
 const DEFAULT_ALERT_INTERVAL_SECONDS = 60;
@@ -86,27 +102,31 @@ export function startAlertEvaluation(): void {
 
 type AlertRule = typeof alertRules.$inferSelect;
 
-async function evaluateRule(rule: AlertRule): Promise<void> {
+/** One fresh reading, with what it belongs to for the notification text. */
+interface MetricSample {
+  value: number;
+  label: string;
+}
+
+async function evaluateRule(rule: AlertRule, freshAfter: Date): Promise<void> {
   // Deduplication: skip if triggered recently
   if (rule.lastTriggeredAt) {
     const lastTriggered = rule.lastTriggeredAt instanceof Date
       ? rule.lastTriggeredAt.getTime()
       : new Date(rule.lastTriggeredAt as any).getTime();
-    if (Date.now() - lastTriggered < DEDUP_WINDOW_MS) {
+    if (Date.now() - lastTriggered < REPEAT_ALERT_INTERVAL_MS) {
       return;
     }
   }
 
-  // Get the latest metric value based on resource type
-  const metricValue = await getLatestMetricValue(rule);
-  if (metricValue === null) return; // No metric data available
-
-  // Check if threshold is exceeded
-  const exceeded = checkThreshold(metricValue, rule.operator, rule.threshold);
-  if (!exceeded) return;
+  // Any member of the rule's scope breaching is enough to fire. The notification
+  // names the member, so a worker's breach is not hidden behind another's.
+  const breach = await worstBreach(rule, freshAfter);
+  if (!breach) return;
 
   // Threshold exceeded — create alert event
-  const message = buildAlertMessage(rule, metricValue);
+  const metricValue = breach.value;
+  const message = buildAlertMessage(rule, metricValue, breach.label);
   const severity = getSeverity(rule, metricValue);
 
   const eventId = crypto.randomUUID();
@@ -125,11 +145,6 @@ async function evaluateRule(rule: AlertRule): Promise<void> {
     createdAt: now,
   });
 
-  // Update lastTriggeredAt on the rule
-  await db.update(alertRules)
-    .set({ lastTriggeredAt: now })
-    .where(eq(alertRules.id, rule.id));
-
   console.log(`[alerts] Rule "${rule.name}" triggered: ${message}`);
 
   // Send notification through the linked channel
@@ -139,66 +154,128 @@ async function evaluateRule(rule: AlertRule): Promise<void> {
       .get();
 
     if (channel) {
-      await sendNotification(channel, {
-        title: `Alert: ${rule.name}`,
-        message,
-        severity,
-      });
+      try {
+        await sendNotification(channel, {
+          title: `Alert: ${rule.name}`,
+          message,
+          severity,
+        });
+      } catch (e) {
+        console.error(`[alerts] Notification for rule "${rule.name}" failed:`, (e as any)?.message ?? e);
+      }
     } else {
       console.warn(`[alerts] Channel ${rule.channelId} not found for rule "${rule.name}"`);
     }
   }
+
+  // Written after the send attempt rather than before it. A channel that keeps
+  // failing still counts as an attempt: were the timestamp left unset, every
+  // cycle would write a fresh alert event for the same fault.
+  await db.update(alertRules)
+    .set({ lastTriggeredAt: new Date() })
+    .where(eq(alertRules.id, rule.id));
 }
 
-async function getLatestMetricValue(rule: AlertRule): Promise<number | null> {
-  const metric = rule.metric;
+/** The member of the rule's scope breaching the threshold furthest, or null. */
+async function worstBreach(rule: AlertRule, freshAfter: Date): Promise<MetricSample | null> {
+  let worst: MetricSample | null = null;
+  for (const sample of await latestSamples(rule, freshAfter)) {
+    if (!checkThreshold(sample.value, rule.operator, rule.threshold)) continue;
+    if (!worst || isFurtherPast(sample.value, worst.value, rule.operator)) worst = sample;
+  }
+  return worst;
+}
+
+/**
+ * Whether `value` is a more extreme breach than `other` for this operator. For
+ * `lt`/`lte` that is the smaller value, so the reported number is the one that
+ * actually crossed the line. Equality has no direction, so the first breach stands.
+ */
+function isFurtherPast(value: number, other: number, operator: string): boolean {
+  if (operator === 'gt' || operator === 'gte') return value > other;
+  if (operator === 'lt' || operator === 'lte') return value < other;
+  return false;
+}
+
+/**
+ * The latest fresh reading for each member of a rule's scope: one per worker for
+ * worker rules, one per container for container and application rules.
+ *
+ * Reading only the newest row in the table, as this used to, let one member's
+ * row hide another member's breach. Application rules also ignored their
+ * `resourceId` and read any container at all.
+ */
+async function latestSamples(rule: AlertRule, freshAfter: Date): Promise<MetricSample[]> {
+  const workerNames = new Map(
+    (await db.select({ id: workers.id, name: workers.name }).from(workers).all())
+      .map((worker) => [worker.id, worker.name] as const),
+  );
 
   if (rule.resourceType === 'worker') {
-    const query = rule.resourceId
-      ? db.select().from(workerMetrics)
-          .where(eq(workerMetrics.workerId, rule.resourceId))
-          .orderBy(desc(workerMetrics.collectedAt))
-          .limit(1)
-      : db.select().from(workerMetrics)
-          .orderBy(desc(workerMetrics.collectedAt))
-          .limit(1);
+    const rows = await db.select().from(workerMetrics)
+      .where(and(
+        gte(workerMetrics.collectedAt, freshAfter),
+        rule.resourceId ? eq(workerMetrics.workerId, rule.resourceId) : undefined,
+      ))
+      .orderBy(desc(workerMetrics.collectedAt))
+      .all();
 
-    const row = await query.get();
-    if (!row) return null;
-
-    return extractWorkerMetric(row, metric);
+    return latestPerKey(rows, (row) => row.workerId).flatMap((row) => {
+      const value = extractWorkerMetric(row, rule.metric);
+      if (value === null) return [];
+      return [{ value, label: `worker ${workerNames.get(row.workerId) ?? row.workerId}` }];
+    });
   }
 
-  if (rule.resourceType === 'container') {
-    const query = rule.resourceId
-      ? db.select().from(containerMetrics)
-          .where(eq(containerMetrics.containerId, rule.resourceId))
-          .orderBy(desc(containerMetrics.collectedAt))
-          .limit(1)
-      : db.select().from(containerMetrics)
-          .orderBy(desc(containerMetrics.collectedAt))
-          .limit(1);
+  if (rule.resourceType === 'container' || rule.resourceType === 'application') {
+    let scope;
+    if (rule.resourceType === 'application') {
+      scope = rule.resourceId
+        ? eq(containers.applicationId, rule.resourceId)
+        : isNotNull(containers.applicationId);
+    } else {
+      scope = rule.resourceId ? eq(containers.id, rule.resourceId) : undefined;
+    }
+    const members = await db.select({
+      id: containers.id,
+      name: containers.name,
+      workerId: containers.workerId,
+    }).from(containers).where(scope).all();
+    if (members.length === 0) return [];
 
-    const row = await query.get();
-    if (!row) return null;
-
-    return extractContainerMetric(row, metric);
-  }
-
-  // Application type — check container metrics for containers linked to this application
-  // For now, treat application alerts as container-level (aggregate not needed for MVP)
-  if (rule.resourceType === 'application') {
-    const query = db.select().from(containerMetrics)
+    const memberById = new Map(members.map((member) => [member.id, member] as const));
+    const rows = await db.select().from(containerMetrics)
+      .where(and(
+        inArray(containerMetrics.containerId, members.map((member) => member.id)),
+        gte(containerMetrics.collectedAt, freshAfter),
+      ))
       .orderBy(desc(containerMetrics.collectedAt))
-      .limit(1);
+      .all();
 
-    const row = await query.get();
-    if (!row) return null;
-
-    return extractContainerMetric(row, metric);
+    return latestPerKey(rows, (row) => row.containerId).flatMap((row) => {
+      const value = extractContainerMetric(row, rule.metric);
+      if (value === null) return [];
+      const member = memberById.get(row.containerId);
+      const name = member?.name ?? row.containerId;
+      const worker = member?.workerId ? workerNames.get(member.workerId) ?? member.workerId : null;
+      return [{ value, label: worker ? `container ${name} on worker ${worker}` : `container ${name}` }];
+    });
   }
 
-  return null;
+  return [];
+}
+
+/** Keep the first row per key. Callers pass rows newest first, so that is the latest. */
+function latestPerKey<T>(rows: T[], key: (row: T) => string): T[] {
+  const seen = new Set<string>();
+  const latest: T[] = [];
+  for (const row of rows) {
+    const k = key(row);
+    if (seen.has(k)) continue;
+    seen.add(k);
+    latest.push(row);
+  }
+  return latest;
 }
 
 function extractWorkerMetric(row: typeof workerMetrics.$inferSelect, metric: string): number | null {
@@ -241,7 +318,7 @@ function checkThreshold(value: number, operator: string, threshold: number): boo
   }
 }
 
-function buildAlertMessage(rule: AlertRule, value: number): string {
+function buildAlertMessage(rule: AlertRule, value: number, label: string): string {
   const operatorSymbol: Record<string, string> = {
     gt: '>',
     lt: '<',
@@ -250,11 +327,8 @@ function buildAlertMessage(rule: AlertRule, value: number): string {
     eq: '==',
   };
   const op = operatorSymbol[rule.operator] || rule.operator;
-  const resource = rule.resourceId
-    ? `${rule.resourceType} ${rule.resourceId}`
-    : `all ${rule.resourceType}s`;
 
-  return `${rule.name}: ${rule.metric} is ${value} (${op} ${rule.threshold}) on ${resource}`;
+  return `${rule.name}: ${rule.metric} is ${value} (${op} ${rule.threshold}) on ${label}`;
 }
 
 function getSeverity(rule: AlertRule, value: number): 'info' | 'warning' | 'critical' {
