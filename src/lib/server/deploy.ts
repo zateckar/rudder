@@ -1173,11 +1173,6 @@ async function deployApplication(
     volumeClient.destroy();
   }
   // Keyed by name, not by key: the replicas of a single-container application
-  if (options.replicas !== undefined) {
-    await db.update(applications).set({ replicas: options.replicas,
-      ...(app.type === 'k8s' ? { manifest: app.manifest } : {}), updatedAt: new Date() })
-      .where(eq(applications.id, app.id));
-  }
   // all share one key and differ only by name.
   const specHashes = new Map(desired.containers.map((c) => [c.name, c.specHash]));
 
@@ -1510,8 +1505,14 @@ async function deployApplication(
     // Mark deployment as succeeded, recording what actually ran. Null when no
     // image reported a digest — an honest "unknown" that rollback falls back
     // from, rather than the tag masquerading as provenance.
+    // A scale is written here and nowhere earlier: a deploy that fails must not
+    // leave the row saying N replicas while one runs. The k8s manifest carries
+    // its own replica count, so it moves with the column.
+    const scale = options.replicas !== undefined
+      ? { replicas: options.replicas, ...(app.type === 'k8s' ? { manifest: app.manifest } : {}) }
+      : {};
     db.transaction((tx) => {
-      tx.update(applications).set({ ...rollback?.configuration, desiredStatus: 'running', updatedAt: new Date() })
+      tx.update(applications).set({ ...rollback?.configuration, ...scale, desiredStatus: 'running', updatedAt: new Date() })
         .where(eq(applications.id, applicationId)).run();
       tx.update(deployments)
         .set({

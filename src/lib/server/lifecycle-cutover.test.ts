@@ -281,6 +281,17 @@ describe('legacy redeploy removal', () => {
   });
 });
 
+describe('scale persistence', () => {
+  test('a scale whose deploy fails leaves the stored replica count unchanged', async () => {
+    const manifest = '{"image":"nginx:1.27"}';
+    db.update(applications).set({ type: 'single', manifest, replicas: 1 }).where(eq(applications.id, appId)).run();
+    refuseStart = true;
+    await expect(executeApplicationDeploy(appId, null, { replicas: 3 })).rejects.toThrow('injected start failure');
+    expect(db.select().from(applications).where(eq(applications.id, appId)).get())
+      .toMatchObject({ replicas: 1, manifest });
+  });
+});
+
 describe('remote creation compensation', () => {
   for (const routingMode of ['labels', 'http'] as const) {
     test(`failed container insert compensates a bare remote create in ${routingMode} mode`, async () => {
