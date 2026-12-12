@@ -35,11 +35,13 @@
     danger: true,
   });
 
-  // Sharing publishes the template's manifest and environment variables, which
-  // often hold credentials, to every user, and any of them can deploy it.
+  // Sharing publishes the template's manifest and environment variables to
+  // every user, and any of them can deploy it. Secret values are never stored
+  // in a template, but a manifest or a variable not marked secret can still
+  // hold a credential.
   const confirmShare = (templateName: string) => confirmSubmit({
     title: `Share the template "${templateName}" with all teams?`,
-    body: 'Every user will be able to read its manifest and environment variables, including any credentials in them, and create applications from it.',
+    body: 'Every user will be able to read its manifest and environment variables and create applications from it. Values of secret variables are not part of a template, but check the manifest and the other variables for credentials.',
     confirmLabel: 'Share template',
   });
 

@@ -10,6 +10,7 @@ import {
   isTeamMember,
   requirePageUser,
 } from '#lib/server/auth.ts';
+import { templateEnvironment } from '#lib/server/template-environment.ts';
 
 /**
  * Whether this caller may share, unshare or delete a template: an admin, or a
@@ -149,7 +150,7 @@ export const actions = {
         type: app.type,
         deploymentFormat: app.deploymentFormat,
         manifest: app.manifest,
-        environment: app.environment,
+        environment: templateEnvironment(app.environment),
         volumes: app.volumes,
         restartPolicy: app.restartPolicy,
         exposedPorts: app.exposedPorts,

@@ -85,6 +85,13 @@
       "when": 1797088678681,
       "tag": "0011_instance_lease",
       "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "6",
+      "when": 1797091333329,
+      "tag": "0012_template_secret_values",
+      "breakpoints": true
     }
   ]
 }

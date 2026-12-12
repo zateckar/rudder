@@ -3,6 +3,7 @@ import { db } from '#lib/db/index.ts';
 import { applicationTemplates, applications } from '#lib/db/schema.ts';
 import { eq } from 'drizzle-orm';
 import { canAccessApplication } from '#lib/server/auth.ts';
+import { templateEnvironment } from '#lib/server/template-environment.ts';
 
 export const POST = async ({ request, cookies }: { request: Request; cookies: any }) => {
   const formData = await request.formData();
@@ -50,7 +51,7 @@ export const POST = async ({ request, cookies }: { request: Request; cookies: an
       type: app.type,
       deploymentFormat: app.deploymentFormat,
       manifest: app.manifest,
-      environment: app.environment,
+      environment: templateEnvironment(app.environment),
       volumes: app.volumes,
       restartPolicy: app.restartPolicy,
       exposedPorts: app.exposedPorts,
