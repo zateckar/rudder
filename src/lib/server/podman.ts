@@ -314,6 +314,8 @@ export interface ContainerInspect {
   };
   NetworkSettings: {
     IPAddress: string;
+    /** Host bindings actually made, as opposed to `HostConfig.PortBindings` as requested. */
+    Ports?: Record<string, Array<{ HostIp?: string; HostPort: string }> | null>;
   };
 }
 

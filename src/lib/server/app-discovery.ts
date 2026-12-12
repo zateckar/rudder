@@ -122,6 +122,23 @@ export function proposedAppName(name: string, labels: Record<string, string> | u
   return match ? match[1] : bare;
 }
 
+/**
+ * Host ports the adopted container actually holds, as the `containers.ports`
+ * column stores them: `{ "80/tcp": [{ hostPort: "8080" }] }`.
+ *
+ * Recorded because the allocator reads that column to know which ports are taken.
+ * Without it an adopted container's port looked free, and the next deploy could
+ * be handed it. Null when nothing is published, as a deploy records it.
+ */
+export function publishedPortsFromContainer(inspect: ContainerInspect): string | null {
+  const bindings: Record<string, Array<{ hostPort: string }>> = {};
+  for (const [port, published] of Object.entries(inspect.NetworkSettings?.Ports ?? {})) {
+    const held = (published ?? []).filter((b) => !!b?.HostPort);
+    if (held.length > 0) bindings[port] = held.map((b) => ({ hostPort: String(b.HostPort) }));
+  }
+  return Object.keys(bindings).length > 0 ? JSON.stringify(bindings) : null;
+}
+
 /** Environment variables worth carrying over, as `applications.environment` JSON. */
 export function environmentFromContainer(inspect: ContainerInspect): string | null {
   // PATH and HOME come from the image, not from configuration. Carrying them
@@ -382,6 +399,8 @@ export async function adoptContainers(
           domain,
           labels: JSON.stringify(redactSecretLabels(inspect.Config?.Labels ?? {})),
           deploymentId,
+          // What the container holds, so the allocator will not hand it out again.
+          ports: publishedPortsFromContainer(inspect),
           // Null on purpose. Rudder did not build this container and cannot say
           // what intent produced it, so the reconciler must never call it stale.
           specHash: null,

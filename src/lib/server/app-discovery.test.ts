@@ -3,10 +3,12 @@ import {
   environmentFromContainer,
   isInfrastructureContainer,
   proposedAppName,
+  publishedPortsFromContainer,
   restartPolicyFromContainer,
   routedDomain,
   volumesFromContainer,
 } from './app-discovery';
+import { pickFreePort } from './ports';
 import { singleMountIntents } from './volumes';
 import type { ContainerInspect } from './podman';
 
@@ -164,6 +166,23 @@ describe('volumesFromContainer', () => {
 
   test('is null when the container mounts nothing', () => {
     expect(volumesFromContainer(inspect())).toBeNull();
+  });
+});
+
+describe('publishedPortsFromContainer', () => {
+  test('records the host ports the container holds, in the shape the allocator reads', () => {
+    const inspect = {
+      NetworkSettings: { IPAddress: '', Ports: { '80/tcp': [{ HostIp: '127.0.0.1', HostPort: '31204' }], '9000/tcp': null } },
+    } as unknown as ContainerInspect;
+    const ports = publishedPortsFromContainer(inspect);
+    expect(JSON.parse(ports!)).toEqual({ '80/tcp': [{ hostPort: '31204' }] });
+    // The allocator must now treat that port as taken.
+    const taken = new Set([31204]);
+    expect(pickFreePort(taken)).not.toBe(31204);
+  });
+
+  test('is null when nothing is published', () => {
+    expect(publishedPortsFromContainer({ NetworkSettings: { IPAddress: '' } } as unknown as ContainerInspect)).toBeNull();
   });
 });
 
