@@ -300,8 +300,10 @@ export const POST: RequestHandler = route(async (event) => {
           // The same https and non-loopback rule as the routing endpoint, because
           // the worker sends this token there. An http PUBLIC_URL would send it in
           // clear text. This is skipped with a warning rather than refused: AppSec
-          // exclusions are not a reason to block provisioning. The script removes
-          // the file when no endpoint is given, so exclusions are not kept on that run.
+          // exclusions are not a reason to block provisioning. With no endpoint the
+          // script removes appsec-config.env and stops the timer, but leaves the
+          // installed rudder-exclusions.yaml alone: the worker keeps the exclusions
+          // it last fetched, and only stops picking up changes.
           const appsecUnreachable = env.PUBLIC_URL ? checkPublicUrlReachable(env.PUBLIC_URL) : null;
           if (appsecUnreachable) {
             console.warn(`AppSec exclusions not provisioned: ${appsecUnreachable}`);
