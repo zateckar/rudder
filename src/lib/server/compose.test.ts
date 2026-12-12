@@ -58,6 +58,18 @@ services:
     expect(c.env).toContain('BARE=');
   });
 
+  test('a null map value is omitted, not written as the string null', () => {
+    const [c] = parse(`
+services:
+  web:
+    image: nginx
+    environment:
+      APP_ENV:
+      REGION: eu
+`);
+    expect(c.env).toEqual(['REGION=eu']);
+  });
+
   test('the map form is unchanged', () => {
     const [c] = parse(`
 services:
@@ -67,6 +79,47 @@ services:
       APP_ENV: production
 `);
     expect(c.env).toEqual(['APP_ENV=production']);
+  });
+});
+
+describe('command and entrypoint', () => {
+  test('a string command is split into shell words, quotes respected', () => {
+    const [c] = parse(`
+services:
+  web:
+    image: nginx
+    command: nginx -g 'daemon off;'
+`);
+    expect(c.command).toEqual(['nginx', '-g', 'daemon off;']);
+  });
+
+  test('a string entrypoint honours double quotes and escapes, without expanding variables', () => {
+    const [c] = parse(`
+services:
+  web:
+    image: nginx
+    entrypoint: /bin/sh -c "echo \\"$HOME\\" hi"
+`);
+    expect(c.entrypoint).toEqual(['/bin/sh', '-c', 'echo "$HOME" hi']);
+  });
+
+  test('a list form is passed through unchanged', () => {
+    const [c] = parse(`
+services:
+  web:
+    image: nginx
+    command: ["nginx", "-g", "daemon off;"]
+`);
+    expect(c.command).toEqual(['nginx', '-g', 'daemon off;']);
+  });
+
+  test('an unclosed quote is refused rather than guessed at', () => {
+    expect(() => parse(`
+services:
+  web:
+    image: nginx
+    command: nginx -g 'daemon off;
+`)).toThrow(/unclosed/);
   });
 });
 

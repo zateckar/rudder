@@ -16,6 +16,48 @@ import { describeYamlError } from './yaml-errors';
 import type { MountIntent } from './mounts';
 import { composeVolumeName, isHostPathSource, volumeBaseName } from './volumes';
 
+/**
+ * Split a `command` or `entrypoint` written as one string, the way Compose does:
+ * shell words with quotes and backslash escapes, and no expansion. Left whole it
+ * became a single argument, so `nginx -g 'daemon off;'` ran a program literally
+ * named with spaces in it.
+ */
+export function splitCommandLine(line: string): string[] {
+  const words: string[] = [];
+  let word = '';
+  let inWord = false;
+  let quote: '"' | "'" | null = null;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      else word += ch;
+    } else if (quote === '"') {
+      if (ch === '"') quote = null;
+      else if (ch === '\\' && i + 1 < line.length && '"\\$`'.includes(line[i + 1])) word += line[++i];
+      else word += ch;
+    } else if (ch === "'" || ch === '"') {
+      quote = ch;
+      inWord = true;
+    } else if (ch === '\\' && i + 1 < line.length) {
+      word += line[++i];
+      inWord = true;
+    } else if (/\s/.test(ch)) {
+      if (inWord) {
+        words.push(word);
+        word = '';
+        inWord = false;
+      }
+    } else {
+      word += ch;
+      inWord = true;
+    }
+  }
+  if (quote) throw new ManifestError(`Command "${line}" has an unclosed ${quote} quote.`);
+  if (inWord) words.push(word);
+  return words;
+}
+
 export interface ComposeService {
   image?: string;
   build?: string | { context?: string; dockerfile?: string };
@@ -198,7 +240,12 @@ export function parseCompose(manifest: string, ctx: PlanContext): DeploymentPlan
           }
         }
       } else {
-        Object.assign(env, service.environment);
+        // A null value (`KEY:` with nothing after it) means "take it from the
+        // shell". Rudder has no shell to take it from, so the variable is left
+        // out rather than written as the string "null".
+        for (const [key, value] of Object.entries(service.environment)) {
+          if (value !== null && value !== undefined) env[key] = String(value);
+        }
       }
     }
 
@@ -440,8 +487,8 @@ export function parseCompose(manifest: string, ctx: PlanContext): DeploymentPlan
       aliases,
       restartPolicy,
       labels,
-      command: service.command ? (Array.isArray(service.command) ? service.command : [service.command]) : undefined,
-      entrypoint: service.entrypoint ? (Array.isArray(service.entrypoint) ? service.entrypoint : [service.entrypoint]) : undefined,
+      command: service.command ? (Array.isArray(service.command) ? service.command : splitCommandLine(service.command)) : undefined,
+      entrypoint: service.entrypoint ? (Array.isArray(service.entrypoint) ? service.entrypoint : splitCommandLine(service.entrypoint)) : undefined,
       workingDir: service.working_dir,
       memory,
       cpuQuota: cpu?.cpuQuota,
