@@ -287,6 +287,8 @@ export interface DesiredStateInput {
    * allocating for real; omitted when reconciling, which is only comparing.
    */
   allocatePort?: PortAllocator;
+  /** Host ports other applications hold on the worker; see `PlanContext`. */
+  takenHostPorts?: ReadonlySet<number>;
 }
 
 export interface DesiredContainer {
@@ -361,6 +363,7 @@ export function desiredState(input: DesiredStateInput): DesiredApp {
     healthcheck: app.healthcheck,
     gitRepo: app.gitRepo,
     allocatePort,
+    takenHostPorts: input.takenHostPorts,
   };
 
   const plan = buildDeploymentPlan(

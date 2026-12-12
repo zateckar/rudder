@@ -220,6 +220,12 @@ export interface PlanContext {
   team?: { id: string; name: string };
   /** Draws a free host port on the target worker. Collision-checked by the caller. */
   allocatePort: PortAllocator;
+  /**
+   * Host ports another application holds on the target worker. A host port a
+   * user names must avoid these. Omitted when only comparing (reconcile), where
+   * no allocation happens and nothing is being published.
+   */
+  takenHostPorts?: ReadonlySet<number>;
   /** `applications.replicas`, honoured by the single-container format. */
   replicas?: number | null;
   /** `applications.environment` JSON, for formats with nowhere else to put it. */

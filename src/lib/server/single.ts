@@ -22,6 +22,7 @@ import {
 import { SINGLE_IMAGE_KEY } from './image-digests';
 import type { MountIntent } from './mounts';
 import { ALIAS_LABEL, networkAliases } from './networks';
+import { requestedHostPortProblem } from './ports';
 
 /** What the application form stores in `applications.manifest`. */
 export interface SingleConfig {
@@ -126,9 +127,21 @@ export function parseSingle(
         // An explicit host port is honoured for a single replica — the user
         // asked for that number and something outside Rudder may depend on it.
         // Replicas cannot all hold it, so they are allocated instead.
-        const hostPort = replicaCount > 1 || !p.hostPort?.trim()
-          ? String(ctx.allocatePort())
-          : p.hostPort.trim();
+        let hostPort: string;
+        if (replicaCount > 1 || !p.hostPort?.trim()) {
+          hostPort = String(ctx.allocatePort());
+        } else {
+          // Checked here, because the form accepts any text and Podman would be
+          // the first thing to object. Only a port that is actually published is
+          // checked: replicas that are allocated never reach this branch.
+          const requested = p.hostPort.trim();
+          if (!/^\d+$/.test(requested)) {
+            throw new ManifestError(`Host port "${requested}" is not a number. Leave the host port empty to have one assigned.`);
+          }
+          const problem = requestedHostPortProblem(Number(requested), ctx.takenHostPorts ?? new Set());
+          if (problem) throw new ManifestError(problem);
+          hostPort = requested;
+        }
         ports[`${p.containerPort}/${p.protocol || 'tcp'}`] = [{ hostPort }];
       }
     } else {

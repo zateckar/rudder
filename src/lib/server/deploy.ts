@@ -1126,6 +1126,7 @@ async function deployApplication(
       worker,
       team,
       volumeRegistry,
+      takenHostPorts: takenPorts,
       allocatePort: () => {
         const port = pickFreePort(takenPorts);
         takenPorts.add(port);

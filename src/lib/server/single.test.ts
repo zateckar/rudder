@@ -71,10 +71,35 @@ describe('parseSingle', () => {
     // it — a firewall rule, a monitoring probe.
     const manifest = JSON.stringify({
       image: 'nginx',
-      ports: [{ containerPort: '80', hostPort: '8080', protocol: 'tcp' }],
+      ports: [{ containerPort: '80', hostPort: '18080', protocol: 'tcp' }],
     });
     const [c] = parse(manifest);
-    expect(c.ports['80/tcp']).toEqual([{ hostPort: '8080' }]);
+    expect(c.ports['80/tcp']).toEqual([{ hostPort: '18080' }]);
+  });
+
+  test('refuses an explicit host port that the worker or Rudder cannot give out', () => {
+    const withHostPort = (hostPort: string) => JSON.stringify({
+      image: 'nginx',
+      ports: [{ containerPort: '80', hostPort, protocol: 'tcp' }],
+    });
+    // Worker services: the Podman API, CrowdSec, the metrics endpoint.
+    expect(() => parse(withHostPort('8080'))).toThrow(/worker's own services/);
+    expect(() => parse(withHostPort('9100'))).toThrow(/worker's own services/);
+    // Rudder's own allocator range.
+    expect(() => parse(withHostPort('31000'))).toThrow(/range Rudder assigns/);
+    // Privileged, and beyond the port space.
+    expect(() => parse(withHostPort('80'))).toThrow(/from 1024 to 65535/);
+    expect(() => parse(withHostPort('70000'))).toThrow(/from 1024 to 65535/);
+    expect(() => parse(withHostPort('http'))).toThrow(/is not a number/);
+  });
+
+  test('refuses an explicit host port another application already holds', () => {
+    const manifest = JSON.stringify({
+      image: 'nginx',
+      ports: [{ containerPort: '80', hostPort: '18080', protocol: 'tcp' }],
+    });
+    expect(() => parse(manifest, { takenHostPorts: new Set([18080]) })).toThrow(/already in use/);
+    expect(parse(manifest, { takenHostPorts: new Set([18081]) })[0].ports['80/tcp']).toEqual([{ hostPort: '18080' }]);
   });
 
   test('allocates instead when there is more than one replica', () => {

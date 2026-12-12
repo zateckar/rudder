@@ -39,6 +39,37 @@ export function pickFreePort(taken: Set<number>): number {
 }
 
 /**
+ * Host ports the worker's own services listen on. No application may publish
+ * one: Traefik's extra HTTPS entrypoints, the Podman API, CrowdSec, Traefik's
+ * metrics and the host metrics endpoint. The worker's 22 and 443 are below the
+ * floor a user-chosen port must clear anyway.
+ */
+export const WORKER_SERVICE_PORTS: ReadonlySet<number> = new Set([
+  1443, 2443, 3443, 4443, 7422, 8080, 8081, 8082, 9100,
+]);
+
+/**
+ * Why a user-chosen host port cannot be published on a worker, or null if it
+ * can. `taken` holds the host ports other applications already hold there.
+ */
+export function requestedHostPortProblem(port: number, taken: ReadonlySet<number>): string | null {
+  if (!Number.isInteger(port) || port < 1024 || port > 65535) {
+    return `Host port ${port} is not usable: choose a whole number from 1024 to 65535, or leave the host port empty.`;
+  }
+  if (port >= PORT_RANGE_START && port < PORT_RANGE_END) {
+    return `Host port ${port} is in the range Rudder assigns host ports from (${PORT_RANGE_START}-${PORT_RANGE_END - 1}). ` +
+      'Leave the host port empty and Rudder will assign one.';
+  }
+  if (WORKER_SERVICE_PORTS.has(port)) {
+    return `Host port ${port} is used by the worker's own services and cannot be published.`;
+  }
+  if (taken.has(port)) {
+    return `Host port ${port} is already in use by another application on this worker.`;
+  }
+  return null;
+}
+
+/**
  * The allocator a manifest parser is handed.
  *
  * Parsers take one rather than calling `pickFreePort` themselves, because only
