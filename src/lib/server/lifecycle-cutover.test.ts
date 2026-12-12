@@ -19,6 +19,7 @@ const deployId = crypto.randomUUID();
 const removed: string[] = [];
 const started: string[] = [];
 let refuseStart = false;
+let refuseRemove = false;
 const server = Bun.serve({ port: 0, async fetch(request) {
   const path = new URL(request.url).pathname;
   if (path === '/networks/create') return Response.json({ Id: 'test-network' });
@@ -38,6 +39,7 @@ const server = Bun.serve({ port: 0, async fetch(request) {
     return new Response(null, { status: 204 });
   }
   if (request.method === 'DELETE') {
+    if (refuseRemove && path.includes('old-runtime')) return new Response('injected removal failure', { status: 500 });
     removed.push(new URL(request.url).pathname);
     return new Response(null, { status: 204 });
   }
@@ -69,6 +71,7 @@ beforeEach(() => {
   removed.length = 0;
   started.length = 0;
   refuseStart = false;
+  refuseRemove = false;
 });
 const row = (id: string) => db.select().from(containers).where(eq(containers.id, id)).get()!;
 
@@ -266,6 +269,15 @@ describe('cleanup serialization and eligibility', () => {
     expect(result.message).toContain('expired');
     expect(result.statusCode).toBe(409);
     expect(removed).toEqual([]);
+  });
+});
+
+describe('legacy redeploy removal', () => {
+  test('a previous container that cannot be removed keeps its row and nothing new is created', async () => {
+    refuseRemove = true;
+    await expect(executeApplicationDeploy(appId)).rejects.toThrow('Could not remove previous container old');
+    expect(row(oldId)).toBeDefined();
+    expect(started).toEqual([]);
   });
 });
 

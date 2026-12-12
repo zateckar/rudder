@@ -1276,10 +1276,13 @@ async function deployApplication(
       }
 
       for (const existing of existingContainers) {
+        // Abort on a real failure. The row is what reserves the container's host
+        // port: deleting it while the container still runs leaves a port nothing
+        // tracks, and the next create on it fails. Already-gone counts as removed.
         try {
-          await podmanClient.removeContainer(existing.containerId, true);
+          await podmanClient.ensureContainerRemoved(existing.containerId, true);
         } catch (e: any) {
-          console.warn(`Failed to remove old container ${existing.containerId}:`, e.message);
+          throw new Error(`Could not remove previous container ${existing.name}: ${e.message}`);
         }
         await db.delete(containers).where(eq(containers.id, existing.id));
       }
