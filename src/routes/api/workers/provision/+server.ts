@@ -295,10 +295,18 @@ export const POST: RequestHandler = route(async (event) => {
 
           // AppSec exclusions go to every worker, not only http-mode ones: which
           // CRS rules an application is exempt from has nothing to do with how
-          // Traefik learns its routes. Skipped only when there is no PUBLIC_URL
-          // to hand out, in which case the worker keeps whatever it already has
-          // rather than losing its exclusions and banning their users.
-          const appsecConfig = env.PUBLIC_URL
+          // Traefik learns its routes. Skipped when there is no PUBLIC_URL to hand
+          // out, or when the one set cannot be reached safely (see below).
+          // The same https and non-loopback rule as the routing endpoint, because
+          // the worker sends this token there. An http PUBLIC_URL would send it in
+          // clear text. This is skipped with a warning rather than refused: AppSec
+          // exclusions are not a reason to block provisioning. The script removes
+          // the file when no endpoint is given, so exclusions are not kept on that run.
+          const appsecUnreachable = env.PUBLIC_URL ? checkPublicUrlReachable(env.PUBLIC_URL) : null;
+          if (appsecUnreachable) {
+            console.warn(`AppSec exclusions not provisioned: ${appsecUnreachable}`);
+          }
+          const appsecConfig = env.PUBLIC_URL && !appsecUnreachable
             ? {
                 endpoint: appsecEndpointUrl(worker.id, env.PUBLIC_URL),
                 token: workerToken,
