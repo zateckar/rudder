@@ -142,6 +142,20 @@ test('account-free refresh probes the previous month only when a fresh install s
   expect(urls).toHaveLength(1);
 });
 
+test('a release already downloaded this month is not fetched again whatever its build date', async () => {
+  let fetches = 0;
+  const fetchCounting = (async () => {
+    fetches++;
+    return new Response(null, { status: 404 });
+  }) as unknown as typeof fetch;
+  // Built in December, published as the January release.
+  const current = { index, buildTime: new Date('2025-12-30'), source: 'db-ip' as const, release: '2026-01' };
+  expect(await refreshPublicCityDatabase('unused', new Date('2026-01-20T10:00:00Z'), current, fetchCounting)).toBe(current);
+  expect(fetches).toBe(0);
+  await refreshPublicCityDatabase('unused', new Date('2026-02-02T10:00:00Z'), current, fetchCounting);
+  expect(fetches).toBe(1);
+});
+
 test('counts the address matchers a policy compiles to and flags a pathologically fragmented one', () => {
   const policy = { ...empty, denyGeo: ['US-CA'] };
   const rules = geographicDenialPredicates([policy], index);

@@ -20,7 +20,13 @@ const MAX_DOWNLOAD_BYTES = 256 * 1024 * 1024;
 const V4_END = 1n << 32n;
 const DOWNLOAD_URL = 'https://download.db-ip.com/free/dbip-city-lite-';
 
-export type GeographicDataset = { index: GeographicIndex; buildTime: Date; source: 'db-ip' | 'maxmind' };
+export type GeographicDataset = {
+  index: GeographicIndex;
+  buildTime: Date;
+  source: 'db-ip' | 'maxmind';
+  /** The DB-IP monthly release (`YYYY-MM`) last downloaded while this dataset was active. */
+  release?: string;
+};
 let active: GeographicDataset | undefined;
 let loading: Promise<void> | undefined;
 let revision = 0;
@@ -317,18 +323,25 @@ export async function refreshPublicCityDatabase(
   path: string, now: Date, current?: GeographicDataset, request = fetch,
 ) {
   const month = now.toISOString().slice(0, 7);
-  if (current?.buildTime.toISOString().startsWith(month)) return current;
+  // A release can be built late in the month before the one it is named for, so
+  // the build date alone would re-download an unchanged release every day.
+  if (current && (current.release === month || current.buildTime.toISOString().startsWith(month))) return current;
   const fetchMonth = (release: string) => request(`${DOWNLOAD_URL}${release}.mmdb.gz`, {
     signal: AbortSignal.timeout(120_000), redirect: 'error',
   });
-  let response = await fetchMonth(month);
+  let release = month;
+  let response = await fetchMonth(release);
   if (response.status === 404) {
     await response.body?.cancel();
     if (current) return current;
-    const previous = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 1, 1)).toISOString().slice(0, 7);
-    response = await fetchMonth(previous);
+    release = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 1, 1)).toISOString().slice(0, 7);
+    response = await fetchMonth(release);
   }
-  return installPublicCityDatabase(response, path, current);
+  const dataset = await installPublicCityDatabase(response, path, current);
+  // Also set on `current` when the release was not newer. Not a new object,
+  // which would publish a revision and re-push every worker's routing.
+  dataset.release = release;
+  return dataset;
 }
 
 export function startGeographicRefresh() {
