@@ -1,7 +1,8 @@
 import { json } from '@sveltejs/kit';
 import { db } from '#lib/db/index.ts';
-import { applications, workers } from '#lib/db/schema.ts';
-import { eq } from 'drizzle-orm';
+import { applications, volumes, workers } from '#lib/db/schema.ts';
+import { eq, inArray } from 'drizzle-orm';
+import { referencedVolumeIds } from '#lib/server/app-volumes.ts';
 import type { RequestHandler } from './$types';
 import { requireTeam, route } from '#lib/server/auth.ts';
 import { buildAppDomain, assertDomainAvailable, withApplicationDomainWrite } from '#lib/server/domains.ts';
@@ -55,6 +56,31 @@ export const POST: RequestHandler = route(async (event) => {
   const rateLimitBurst = parseRateLimit(config.rateLimitBurst);
   if (!rateLimitAvg.ok || !rateLimitBurst.ok) {
     return json({ error: RATE_LIMIT_ERROR }, { status: 400 });
+  }
+
+  // The column holds JSON text. An exported file carries it as a string, but a
+  // hand-edited one may inline the array, so accept both and nothing else.
+  const importedVolumes =
+    typeof config.volumes === 'string' && config.volumes
+      ? config.volumes
+      : Array.isArray(config.volumes)
+        ? JSON.stringify(config.volumes)
+        : null;
+
+  // A registry volume has to be one of the target team's, the same rule the edit
+  // form applies. Without it an imported file naming another team's volume id
+  // mounted that team's data under its name and path, and deleting the mount
+  // with `registry=1` deleted their registry row.
+  const volumeIds = [...new Set(referencedVolumeIds(importedVolumes))];
+  if (volumeIds.length) {
+    const rows = await db.select({ id: volumes.id, teamId: volumes.teamId })
+      .from(volumes).where(inArray(volumes.id, volumeIds)).all();
+    if (rows.length !== volumeIds.length || rows.some((row) => row.teamId !== teamId)) {
+      return json(
+        { error: 'The imported configuration references a volume that does not belong to this team. Remove it from the file and import again.' },
+        { status: 400 },
+      );
+    }
   }
 
   // Validate name format
@@ -112,7 +138,7 @@ export const POST: RequestHandler = route(async (event) => {
     deploymentFormat: config.deploymentFormat || 'compose',
     manifest,
     environment: config.environment || null,
-    volumes: config.volumes || null,
+    volumes: importedVolumes,
     restartPolicy: config.restartPolicy || 'always',
     autoUpdateEnabled: config.autoUpdateEnabled === true,
     autoUpdateIntervalMinutes,

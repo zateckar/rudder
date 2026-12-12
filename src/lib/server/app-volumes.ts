@@ -301,7 +301,7 @@ export function buildAppStorage(input: BuildAppStorageInput): AppStorage {
  * Malformed JSON yields none, which is how `singleMountIntents` reads the same
  * column — so the two agree on an application with an unusable one.
  */
-function referencedVolumeIds(raw: string | null | undefined): string[] {
+export function referencedVolumeIds(raw: string | null | undefined): string[] {
   if (!raw) return [];
   try {
     const declared = JSON.parse(raw);
