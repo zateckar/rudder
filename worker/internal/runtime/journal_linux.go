@@ -105,7 +105,33 @@ func OpenJournal(dir, bootID string) (*Journal, error) {
 	if err := errors.Join(parent.Sync(), parent.Close()); err != nil {
 		return nil, err
 	}
+	removeAbandonedTemps(dir, time.Now())
 	return &Journal{dir: dir, bootID: bootID}, nil
+}
+
+// abandonedTempAge is far beyond any single write, so a temp file this old
+// belongs to a writer that died between creating and renaming it.
+const abandonedTempAge = time.Hour
+
+// removeAbandonedTemps deletes temp files that writeState left behind when its
+// process died mid-write; they are never read, only accumulate. Recent ones are
+// kept because another process may be writing through the same directory now.
+// Best effort: a file that cannot be removed is tried again at the next open.
+func removeAbandonedTemps(dir string, now time.Time) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if !strings.HasPrefix(entry.Name(), ".runtime-") || !entry.Type().IsRegular() {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil || now.Sub(info.ModTime()) < abandonedTempAge {
+			continue
+		}
+		_ = os.Remove(filepath.Join(dir, entry.Name()))
+	}
 }
 
 func (j *Journal) InstallGeneration(ctx context.Context, generation Generation) error {

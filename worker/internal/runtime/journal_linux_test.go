@@ -3,11 +3,13 @@ package runtime
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 const (
@@ -40,6 +42,38 @@ func journalFixture(t *testing.T) (*Journal, Operation) {
 	return j, Operation{
 		ID: operationID, Generation: generationID, Session: firstSession, Attempt: attemptID,
 		Revision: 1, Action: Sleep, Members: members,
+	}
+}
+
+func TestOpenRemovesOnlyAbandonedTempFiles(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "runtime")
+	if _, err := OpenJournal(dir, firstBoot); err != nil {
+		t.Fatal(err)
+	}
+	abandoned := filepath.Join(dir, ".runtime-abandoned")
+	inFlight := filepath.Join(dir, ".runtime-in-flight")
+	record := filepath.Join(dir, "record")
+	for _, path := range []string{abandoned, inFlight, record} {
+		if err := os.WriteFile(path, []byte("{}"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	old := time.Now().Add(-2 * abandonedTempAge)
+	for _, path := range []string{abandoned, record} {
+		if err := os.Chtimes(path, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := OpenJournal(dir, firstBoot); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(abandoned); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("abandoned temp file survived: %v", err)
+	}
+	for _, path := range []string{inFlight, record} {
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("%s was removed: %v", filepath.Base(path), err)
+		}
 	}
 }
 
