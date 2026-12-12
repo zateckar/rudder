@@ -479,6 +479,18 @@ describe('buildMiddlewareOpts', () => {
     });
   });
 
+  test('ignores stored rate limits Traefik cannot parse as integers', () => {
+    // These came from rows written before the write sites validated input; a
+    // fractional or huge average makes Traefik reject the whole worker document.
+    for (const rateLimitAvg of [0.5, 1e300, -3, NaN, '0.5' as any]) {
+      expect(buildMiddlewareOpts({ rateLimitAvg })).toBeUndefined();
+    }
+    expect(buildMiddlewareOpts({ rateLimitAvg: 40, rateLimitBurst: 2.5 })).toMatchObject({
+      rateLimitAvg: 40,
+      rateLimitBurst: 80,
+    });
+  });
+
   test('extracts the health check path from a curl healthcheck', () => {
     const opts = buildMiddlewareOpts({
       healthcheck: JSON.stringify({ test: 'curl -f http://localhost:80/healthz' }),

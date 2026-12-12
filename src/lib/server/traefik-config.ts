@@ -31,6 +31,7 @@ import { networkDenialRule } from './network-access';
 import { cachedGeographicPredicates, type GeographicIndex } from './geo-network-policy';
 import { geographicDataset } from './geoip-policy-data';
 import { hasGeographicRules, type NetworkPolicy } from '#lib/network-access.ts';
+import { MAX_RATE_LIMIT } from '#lib/rate-limit-settings.ts';
 
 export interface DynamicConfig {
   http: {
@@ -201,13 +202,26 @@ function applyIndexedPath(root: any, path: string[], value: string): void {
  * Shared with the deploy path so `labels` and `http` mode workers apply exactly
  * the same rate limit, auth mode and health check.
  */
+/**
+ * A stored rate limit, if it is one Traefik can take. Rows written before the
+ * write sites validated their input can hold fractions or huge values, and one
+ * such value makes Traefik reject the worker's entire dynamic document. Ignoring
+ * it leaves the app unlimited rather than taking every route on the worker down.
+ */
+function usableRateLimit(raw: unknown): number | null {
+  return typeof raw === 'number' && Number.isSafeInteger(raw) && raw >= 1 && raw <= MAX_RATE_LIMIT
+    ? raw
+    : null;
+}
+
 export function buildMiddlewareOpts(app: any): AppMiddlewareOptions | undefined {
   const opts: AppMiddlewareOptions = {};
   let hasOpts = false;
 
-  if (app.rateLimitAvg && app.rateLimitAvg > 0) {
-    opts.rateLimitAvg = app.rateLimitAvg;
-    opts.rateLimitBurst = app.rateLimitBurst || app.rateLimitAvg * 2;
+  const rateLimitAvg = usableRateLimit(app.rateLimitAvg);
+  if (rateLimitAvg !== null) {
+    opts.rateLimitAvg = rateLimitAvg;
+    opts.rateLimitBurst = usableRateLimit(app.rateLimitBurst) ?? rateLimitAvg * 2;
     hasOpts = true;
   }
 

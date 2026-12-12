@@ -8,6 +8,7 @@ import { buildAppDomain, assertDomainAvailable, withApplicationDomainWrite } fro
 import { normalizeTokenHeader, tokenHeaderNameError } from '#lib/server/oidc.ts';
 import { parseExposedPorts, serializeExposedPorts } from '#lib/server/deploy/plan.ts';
 import { IMAGE_UPDATE_INTERVAL_ERROR, parseImageUpdateInterval } from '#lib/image-update-settings.ts';
+import { RATE_LIMIT_ERROR, parseRateLimit } from '#lib/rate-limit-settings.ts';
 import { createApplicationWithQuota } from '#lib/server/quota.ts';
 
 /** A token header name from an imported file, or null if it is unusable. */
@@ -46,6 +47,14 @@ export const POST: RequestHandler = route(async (event) => {
   const autoUpdateIntervalMinutes = parseImageUpdateInterval(config.autoUpdateIntervalMinutes);
   if (autoUpdateIntervalMinutes === null) {
     return json({ error: IMAGE_UPDATE_INTERVAL_ERROR }, { status: 400 });
+  }
+
+  // Refused rather than clamped: an imported limit that is not the one the file
+  // names is worse than no import, and the form path validates the same range.
+  const rateLimitAvg = parseRateLimit(config.rateLimitAvg);
+  const rateLimitBurst = parseRateLimit(config.rateLimitBurst);
+  if (!rateLimitAvg.ok || !rateLimitBurst.ok) {
+    return json({ error: RATE_LIMIT_ERROR }, { status: 400 });
   }
 
   // Validate name format
@@ -112,8 +121,8 @@ export const POST: RequestHandler = route(async (event) => {
     // Anything unreadable degrades to undeclared, which is the safe direction —
     // one route rather than several.
     exposedPorts: serializeExposedPorts(parseExposedPorts(config.exposedPorts)),
-    rateLimitAvg: config.rateLimitAvg || null,
-    rateLimitBurst: config.rateLimitBurst || null,
+    rateLimitAvg: rateLimitAvg.ok ? rateLimitAvg.value : null,
+    rateLimitBurst: rateLimitBurst.ok ? rateLimitBurst.value : null,
     // Default to the worker's global auth rather than 'none': an imported
     // config should never silently end up less protected than a new app.
     authType: config.authType === 'none' || config.authType === 'oidc' ? config.authType : 'global',
