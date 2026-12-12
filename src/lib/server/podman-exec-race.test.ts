@@ -98,6 +98,9 @@ function handle(socket: net.Socket, method: string, path: string): void {
     return;
   }
 
+  // A container that never exits: the wait is answered only when it does.
+  if (/^\/containers\/[^/]+\/wait$/.test(path) && method === 'POST') return;
+
   if (/^\/containers\/[^/]+\/logs$/.test(path) && method === 'GET') {
     respond(socket, '200 OK', logsBody, 'application/vnd.docker.multiplexed-stream');
     return;
@@ -224,6 +227,24 @@ describe('getContainerLogs bounds', () => {
 
     expect(logs.length).toBeLessThanOrEqual(16 * 1024 * 1024);
     expect(logs.length).toBeGreaterThan(15 * 1024 * 1024);
+  });
+});
+
+describe('waiting on containers and uploads', () => {
+  test('gives up on a container that never exits', async () => {
+    const started = Date.now();
+    await expect(client.waitContainer('crowdsec', 100)).rejects.toThrow(/did not exit/);
+    expect(Date.now() - started).toBeLessThan(5_000);
+  });
+
+  test('abandons an archive upload whose client stops sending', async () => {
+    // The stream is open and never delivers a byte, which is what a client that
+    // stopped mid-upload looks like from here.
+    const stalled = new ReadableStream<Uint8Array>({ start() {} });
+
+    const started = Date.now();
+    await expect(client.putArchiveStream('crowdsec', '/', stalled, 100)).rejects.toThrow(/stalled/);
+    expect(Date.now() - started).toBeLessThan(5_000);
   });
 });
 

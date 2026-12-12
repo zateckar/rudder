@@ -39,6 +39,15 @@ const CLONE_TO = '/to';
 const STAGED_ARCHIVE = '/restore';
 
 /**
+ * How long a copy may run before it is abandoned. A copy of a large volume can
+ * legitimately take hours. It matches the volume-operation lock's expected
+ * duration, so a copy that outlives it has also outlived its lock's diagnostics.
+ */
+const COPY_WAIT_MS = 6 * 60 * 60 * 1000;
+/** The archive check runs `test` and nothing else; a minute is generous. */
+const CHECK_WAIT_MS = 60_000;
+
+/**
  * Keep the helper alive without depending on `sleep infinity`, which BusyBox
  * does not accept everywhere. A backup of a large volume can outlast any single
  * sleep, so it loops.
@@ -201,7 +210,7 @@ export async function restoreVolume(
           [{ kind: 'volume', name: stage, target: CLONE_FROM, mode: 'ro' }],
           ['sh', '-ec', `test -d ${CLONE_FROM}${MOUNT_AT} && test ! -L ${CLONE_FROM}${MOUNT_AT}`],
           async (id) => {
-            if (await client.waitContainer(id) !== 0) {
+            if (await client.waitContainer(id, CHECK_WAIT_MS) !== 0) {
               throw new Error('The archive does not contain the volume/ directory produced by Rudder Backup.');
             }
           },
@@ -253,7 +262,7 @@ async function copyVolumeContents(
     // `/to/from/…`.
     ['sh', '-ec', `${clearTarget}cp -a ${source}/. ${CLONE_TO}/; sync`],
     async (id) => {
-      const exitCode = await client.waitContainer(id);
+      const exitCode = await client.waitContainer(id, COPY_WAIT_MS);
       if (exitCode === 0) return;
 
       // The copy's own words are the only useful diagnosis — a permission

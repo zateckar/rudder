@@ -11,6 +11,8 @@ type RuntimeRow = Pick<typeof containers.$inferSelect, 'id' | 'containerId'>;
 type PolicyClient = Pick<PodmanClient, 'getContainer' | 'createContainer' | 'startContainer' | 'waitContainer' | 'removeContainer'>;
 type SyncClient = PolicyClient & Pick<PodmanClient, 'getContainerStopState'>;
 export const RUNTIME_INTENT_DIRECTORY = '/var/lib/rudder/runtime-intent';
+/** The helper only runs `sync` and `mv`. Anything still running after this is stuck, and holds the deploy lock. */
+const HELPER_WAIT_MS = 60_000;
 const persisted = new Map<string, 'running' | 'stopped'>();
 
 /**
@@ -61,7 +63,7 @@ async function persistWorkerIntent(client: PolicyClient, row: RuntimeRow, intent
   });
   try {
     await client.startContainer(helper.Id);
-    const exitCode = await client.waitContainer(helper.Id);
+    const exitCode = await client.waitContainer(helper.Id, HELPER_WAIT_MS);
     if (exitCode !== 0) throw new Error(`Worker could not persist runtime intent (helper exit ${exitCode})`);
     persisted.set(cacheKey, intent);
   } finally {

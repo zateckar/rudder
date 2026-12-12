@@ -432,6 +432,13 @@ export interface ExecResult {
 }
 
 /**
+ * Silence allowed on an archive upload before it is abandoned. A client that is
+ * still sending has bytes flowing; one that has stopped is not going to resume
+ * within a minute, and its restore should not keep a worker's deploys waiting.
+ */
+const ARCHIVE_IDLE_TIMEOUT_MS = 60_000;
+
+/**
  * Log bytes kept by `getContainerLogs`. Past this the rest of the log is dropped,
  * which is only reached by a `tail`-less or very large request.
  */
@@ -1253,15 +1260,16 @@ export class PodmanClient {
   /**
    * Block until a container exits, and report its status code.
    *
-   * `timeoutMs: null` for the same reason a followed log stream needs it: the
-   * request is idle by design for as long as the container runs, so a socket
-   * inactivity timeout would kill exactly the copies that are doing work.
+   * The caller states how long it will wait. The request sends nothing until the
+   * container exits, so the socket timeout is in effect an overall deadline: when
+   * it fires the request is aborted, and the caller's cleanup removes the
+   * container. Without one, a helper that never exits holds its caller forever.
    */
-  async waitContainer(id: string): Promise<number> {
+  async waitContainer(id: string, timeoutMs: number): Promise<number> {
     const { module: reqModule, options: reqOptions } = this.plan(
       `/containers/${id}/wait`,
       'POST',
-      { timeoutMs: null },
+      { timeoutMs },
     );
 
     return new Promise<number>((resolve, reject) => {
@@ -1281,6 +1289,9 @@ export class PodmanClient {
             reject(new Error(`Could not read the exit status of container ${id}: ${data}`));
           }
         });
+      });
+      req.on('timeout', () => {
+        req.destroy(new Error(`Container ${id} did not exit within ${Math.round(timeoutMs / 1000)}s`));
       });
       req.on('error', reject);
       req.end();
@@ -1326,16 +1337,21 @@ export class PodmanClient {
    * files it was written for and wrong for a restored volume. Chunked transfer
    * encoding — no Content-Length — because the size is not known until the
    * upload ends.
+   *
+   * `idleTimeoutMs` bounds silence on the socket. The upload is read from the
+   * client, so a client that stops sending leaves this socket silent too, and
+   * the caller's lock would otherwise be held until a restart.
    */
   async putArchiveStream(
     id: string,
     destPath: string,
     body: ReadableStream<Uint8Array>,
+    idleTimeoutMs: number = ARCHIVE_IDLE_TIMEOUT_MS,
   ): Promise<void> {
     const { module: reqModule, options: reqOptions } = this.plan(
       `/containers/${id}/archive?path=${encodeURIComponent(destPath)}`,
       'PUT',
-      { headers: { 'Content-Type': 'application/x-tar' }, timeoutMs: null },
+      { headers: { 'Content-Type': 'application/x-tar' }, timeoutMs: idleTimeoutMs },
     );
 
     // fromWeb reads the standard stream API. Bun's Node typings also include
@@ -1343,6 +1359,9 @@ export class PodmanClient {
     const input = Readable.fromWeb(body as unknown as Parameters<typeof Readable.fromWeb>[0]);
     const req = reqModule.request(reqOptions);
     const reply = new Promise<void>((resolve, reject) => {
+      req.once('timeout', () => {
+        req.destroy(new Error(`Archive upload to container ${id} stalled for ${Math.round(idleTimeoutMs / 1000)}s`));
+      });
       req.once('error', reject);
       req.once('response', (res) => {
         let data = '';
