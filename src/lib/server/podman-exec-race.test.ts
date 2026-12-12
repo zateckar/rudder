@@ -38,6 +38,10 @@ let breakNextCreate = false;
 let createCount = 0;
 /** The `Connection` header the start request carried. */
 let startConnectionHeader: string | undefined;
+/** What exec start answers with, when a test needs something other than one short frame. */
+let startBody: Buffer | null = null;
+/** Whether exec start should never answer, like `sleep 999`. */
+let hangStart = false;
 
 let server: net.Server;
 let client: PodmanClient;
@@ -79,7 +83,8 @@ function handle(socket: net.Socket, method: string, path: string): void {
   }
 
   if (/^\/exec\/[^/]+\/start$/.test(path) && method === 'POST') {
-    respond(socket, '200 OK', stdoutFrame('[]\n'), 'application/vnd.docker.multiplexed-stream');
+    if (hangStart) return;
+    respond(socket, '200 OK', startBody ?? stdoutFrame('[]\n'), 'application/vnd.docker.multiplexed-stream');
     // Podman closes a hijacked connection when the command ends. Closing here
     // too is what makes this a reproduction rather than a well-behaved stub.
     socket.end();
@@ -122,10 +127,20 @@ beforeAll(async () => {
           }
         }
 
-        const length = Number(headers.get('content-length') ?? '0');
         const bodyStart = headEnd + 4;
-        if (buffer.length < bodyStart + length) return;
-        buffer = buffer.subarray(bodyStart + length);
+        let consumed: number;
+        if (headers.get('transfer-encoding')?.toLowerCase() === 'chunked') {
+          // The exec start body is streamed without a length; read up to the
+          // terminating zero-length chunk.
+          const end = buffer.indexOf('0\r\n\r\n', bodyStart);
+          if (end === -1) return;
+          consumed = end + 5;
+        } else {
+          const length = Number(headers.get('content-length') ?? '0');
+          if (buffer.length < bodyStart + length) return;
+          consumed = bodyStart + length;
+        }
+        buffer = buffer.subarray(consumed);
 
         const path = (target ?? '').split('?')[0];
         if (/^\/exec\/[^/]+\/start$/.test(path)) {
@@ -150,6 +165,8 @@ beforeEach(() => {
   breakNextCreate = false;
   createCount = 0;
   startConnectionHeader = undefined;
+  startBody = null;
+  hangStart = false;
 });
 
 describe('execContainerHttp on a socket that died under it', () => {
@@ -186,5 +203,34 @@ describe('execContainerHttp on a socket that died under it', () => {
     await client.execContainerHttp('crowdsec', ['cscli', 'version']);
 
     expect(startConnectionHeader).toBe('close');
+  });
+});
+
+describe('execContainerHttp bounds', () => {
+  test('cuts output off at the byte cap and says so', async () => {
+    startBody = stdoutFrame('x'.repeat(4000));
+
+    const result = await client.execContainerHttp('crowdsec', ['yes'], { maxOutputBytes: 1024 });
+
+    expect(result.truncated).toBe(true);
+    expect(result.stdout.length).toBeLessThanOrEqual(1024);
+    expect(result.stdout.length).toBeGreaterThan(0);
+  });
+
+  test('does not flag output that fits under the cap', async () => {
+    const result = await client.execContainerHttp('crowdsec', ['cscli', 'version']);
+
+    expect(result.truncated).toBe(false);
+    expect(result.stdout).toBe('[]\n');
+  });
+
+  test('abandons a command that outlives the deadline', async () => {
+    hangStart = true;
+
+    const started = Date.now();
+    await expect(
+      client.execContainerHttp('crowdsec', ['sleep', '999999'], { timeoutMs: 100 }),
+    ).rejects.toThrow(/timed out/);
+    expect(Date.now() - started).toBeLessThan(5_000);
   });
 });

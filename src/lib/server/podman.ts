@@ -424,7 +424,24 @@ export interface ExecResult {
   exitCodeKnown: boolean;
   /** Why the status could not be read, when it could not. */
   exitCodeError: string | null;
+  /**
+   * Whether the output was cut off at the byte cap. The command may have printed
+   * more, and any structured output is incomplete.
+   */
+  truncated: boolean;
 }
+
+/**
+ * Output kept from one exec. A command that prints more is cut off, so a
+ * `yes` or a runaway log cannot grow the control plane's memory without bound.
+ */
+const EXEC_MAX_OUTPUT_BYTES = 4 * 1024 * 1024;
+/**
+ * Wall-clock bound on one exec's output. A command that is still running when
+ * it expires is abandoned; Podman offers no signal for an exec, so it is not
+ * stopped.
+ */
+const EXEC_TIMEOUT_MS = 5 * 60_000;
 
 export interface ExecStream {
   execId: string;
@@ -1707,8 +1724,12 @@ export class PodmanClient {
       attachStderr?: boolean;
       attachStdin?: boolean;
       tty?: boolean;
+      maxOutputBytes?: number;
+      timeoutMs?: number;
     } = {}
   ): Promise<ExecResult> {
+    const maxOutputBytes = options.maxOutputBytes ?? EXEC_MAX_OUTPUT_BYTES;
+    const timeoutMs = options.timeoutMs ?? EXEC_TIMEOUT_MS;
     // Without a TTY, Podman frames the two streams with an 8-byte header each,
     // which is the only way to tell them apart. With one, they are merged and
     // stderr is unrecoverable — which is why this used to return `stderr: ''`
@@ -1757,8 +1778,9 @@ export class PodmanClient {
 
     const execId = createResult.Id;
 
-    // Step 2: Start exec and capture output. No timeout — the command decides
-    // how long it takes, and the caller decides whether to wait.
+    // Step 2: Start exec and capture output. A command that prints past the
+    // byte cap is cut off, and one that runs past the deadline is abandoned:
+    // a socket inactivity timeout cannot catch `sleep 999`, which is silent.
     //
     // `Connection: close` because Podman hijacks this connection and closes it
     // when the command ends: there is no keeping it alive, and letting the
@@ -1775,10 +1797,24 @@ export class PodmanClient {
     );
 
     const chunks: Buffer[] = [];
+    let bytes = 0;
+    let truncated = false;
 
     await new Promise<void>((resolve, reject) => {
       const req = reqModule.request(reqOptions, (res) => {
-        res.on('data', (chunk: Buffer) => chunks.push(chunk));
+        res.on('data', (chunk: Buffer) => {
+          if (truncated) return;
+          if (bytes + chunk.length <= maxOutputBytes) {
+            chunks.push(chunk);
+            bytes += chunk.length;
+            return;
+          }
+          chunks.push(chunk.subarray(0, maxOutputBytes - bytes));
+          bytes = maxOutputBytes;
+          truncated = true;
+          req.destroy();
+          resolve();
+        });
         res.on('end', () => resolve());
         // Rejecting rather than resolving: a connection that died mid-command
         // used to be indistinguishable from a command that printed nothing and
@@ -1786,6 +1822,10 @@ export class PodmanClient {
         res.on('error', reject);
       });
 
+      const deadline = setTimeout(() => {
+        req.destroy(new Error(`Exec timed out after ${Math.round(timeoutMs / 1000)}s`));
+      }, timeoutMs);
+      req.on('close', () => clearTimeout(deadline));
       req.on('error', reject);
       req.write(JSON.stringify({ Detach: false, Tty: tty }));
       req.end();
@@ -1838,7 +1878,7 @@ export class PodmanClient {
     // protects. `exitCodeKnown` is for the callers that must tell "succeeded"
     // from "never found out" — see the CrowdSec tab, where an unconfirmed empty
     // result must not be rendered as "all clear".
-    return { stdout, stderr, exitCode, exitCodeKnown, exitCodeError };
+    return { stdout, stderr, exitCode, exitCodeKnown, exitCodeError, truncated };
   }
 
   async getContainerStats(id: string): Promise<ContainerStats> {

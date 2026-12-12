@@ -71,6 +71,9 @@ export const POST: RequestHandler = route(async (event) => {
       stderr: result.stderr,
       exitCode: result.exitCode,
       shell,
+      // Output past the control plane's cap was dropped; say so rather than
+      // presenting a cut-off log as the whole of it.
+      truncated: result.truncated,
     });
   });
 });
