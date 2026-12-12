@@ -24,7 +24,7 @@ export function revokeKeysOf(userId: string, teamId: string | null): number {
   return db.delete(apiKeys).where(and(
     eq(apiKeys.createdBy, userId),
     teamId ? eq(apiKeys.teamId, teamId) : isNull(apiKeys.teamId),
-  )).run().changes;
+  )).returning({ id: apiKeys.id }).all().length;
 }
 
 /**
