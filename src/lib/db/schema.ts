@@ -124,6 +124,7 @@ export const workers = sqliteTable('workers', {
    * machine before the fleet follows.
    */
   routingMode: text('routing_mode', { enum: ['labels', 'http'] }).notNull().default('labels'),
+  networkPolicy: text('network_policy', { mode: 'json' }).$type<import('../network-access').NetworkPolicy>(),
   /** Bearer token the worker presents to the config endpoint, encrypted at rest. */
   configToken: text('config_token'),
   /**
@@ -219,6 +220,8 @@ export const applications = sqliteTable('applications', {
    * false positives that motivated this were on ordinary 443 traffic.
    */
   appsecDisabledRules: text('appsec_disabled_rules'),
+  teamNetworkPolicy: text('team_network_policy', { mode: 'json' }).$type<import('../network-access').NetworkPolicy>(),
+  adminNetworkPolicy: text('admin_network_policy', { mode: 'json' }).$type<import('../network-access').NetworkPolicy>(),
   rateLimitAvg: integer('rate_limit_avg'),
   rateLimitBurst: integer('rate_limit_burst'),
   authType: text('auth_type', { enum: ['none', 'oidc', 'global'] }).notNull().default('global'),

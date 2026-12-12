@@ -5,7 +5,8 @@ import { applications, workers } from '#lib/db/schema.ts';
 import { eq, count } from 'drizzle-orm';
 import { checkPublicUrlReachable, configEndpointUrl } from '#lib/server/worker-config-endpoint.ts';
 import { env } from '#lib/server/env.ts';
-import { requireWorker, route } from '#lib/server/auth.ts';
+import { AuthorizationError, requireWorker, route } from '#lib/server/auth.ts';
+import { workerHasNetworkPolicies } from '#lib/server/network-access-store.ts';
 
 /**
  * PUT /api/workers/[id]/routing-mode — switch a worker between reading its
@@ -87,10 +88,15 @@ export const PUT: RequestHandler = route(async (event) => {
     });
   }
 
-  await db
-    .update(workers)
-    .set({ routingMode: 'labels', ...CLEARED_FETCH_STATE })
-    .where(eq(workers.id, worker.id));
+  db.transaction(() => {
+    const current = db.select().from(workers).where(eq(workers.id, worker.id)).get();
+    if (!current) throw new AuthorizationError('Worker not found', 404);
+    if (workerHasNetworkPolicies(current)) {
+      throw new AuthorizationError('Remove the worker and application network access rules before switching to container labels.', 409);
+    }
+    db.update(workers).set({ routingMode: 'labels', ...CLEARED_FETCH_STATE })
+      .where(eq(workers.id, worker.id)).run();
+  });
 
   return json({
     routingMode: 'labels',

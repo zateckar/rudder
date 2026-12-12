@@ -24,6 +24,7 @@ import {
 // Shared with the config generator so `labels` and `http` mode workers apply
 // exactly the same rate limit, auth mode and health check.
 import { buildMiddlewareOpts } from '#lib/server/traefik-config.ts';
+import { CONTROL_PLANE_ROUTING_REQUIRED } from '#lib/network-access.ts';
 import { InvalidAppOidcConfig } from '#lib/server/oidc.ts';
 import { decrypt } from '#lib/server/encryption.ts';
 import { ensureAppNetwork, teardownAppNetwork } from '#lib/server/networks.ts';
@@ -898,6 +899,9 @@ async function deployApplication(
 
   const worker = await db.select().from(workers).where(eq(workers.id, app.workerId)).get();
   if (!worker) return { success: false, message: 'Worker not found', statusCode: 404 };
+  if (worker.routingMode !== 'http' && (app.adminNetworkPolicy || app.teamNetworkPolicy)) {
+    return { success: false, message: CONTROL_PLANE_ROUTING_REQUIRED, statusCode: 409 };
+  }
 
   let middlewareOpts;
   try { middlewareOpts = buildMiddlewareOpts(app); }

@@ -13,6 +13,7 @@
   import { lifecycleControls, lifecycleLabel } from '#lib/client/lifecycle-controls.ts';
   import AppsecMatches from '#lib/components/AppsecMatches.svelte';
   import CrowdsecLearning from '#lib/components/CrowdsecLearning.svelte';
+  import NetworkAccess from '#lib/components/NetworkAccess.svelte';
 
   /** One failed container's output, as the deployment recorded it. */
   interface ContainerOutput {
@@ -2400,6 +2401,7 @@
   <!-- ── Firewall tab ───────────────────────────────────────────────────── -->
   {:else if activeTab === 'firewall'}
     {#key data.application.id}
+      <NetworkAccess endpoint={`/api/applications/${data.application.id}/network-access`} />
       <CrowdsecLearning applicationId={data.application.id} />
     {/key}
     <div class="section">

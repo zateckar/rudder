@@ -14,6 +14,7 @@
  * provider's transformation, done here instead of there. A test runs both over
  * one fixture and compares.
  */
+import { createHash } from 'node:crypto';
 import {
   generateTraefikLabelsForApp,
   renderGlobalOidcConfig,
@@ -23,9 +24,13 @@ import {
   type AppTokenForwarding,
 } from './provisioning';
 import { InvalidAppOidcConfig, normalizeOidcSecret, parseAppOidcConfig } from './oidc';
-import { domainFormatError } from './domains';
+import { domainFormatError, routerName } from './domains';
 import { decryptField } from './encryption';
 import { MAX_ROUTES_PER_CONTAINER, ROUTE_ENTRYPOINTS, routeKey } from './deploy/plan';
+import { networkDenialRule } from './network-access';
+import { cachedGeographicPredicates, type GeographicIndex } from './geo-network-policy';
+import { geographicDataset } from './geoip-policy-data';
+import { hasGeographicRules, type NetworkPolicy } from '#lib/network-access.ts';
 
 export interface DynamicConfig {
   http: {
@@ -270,6 +275,7 @@ export interface RouteGroup {
   entries: RouteEntry[];
   /** Compose services carry no per-app middleware, matching the deploy path. */
   middlewareOpts?: AppMiddlewareOptions;
+  networkPolicies?: readonly (NetworkPolicy | null)[];
 }
 
 /**
@@ -303,8 +309,13 @@ function mergeInto(target: DynamicConfig, source: DynamicConfig): void {
 }
 
 /** Build the dynamic configuration for one set of route groups. */
-export function configForRouteGroups(groups: RouteGroup[], globalOidcEnabled: boolean): DynamicConfig {
+export function configForRouteGroups(
+  groups: RouteGroup[], globalOidcEnabled: boolean, geography?: GeographicIndex,
+): DynamicConfig {
   const config: DynamicConfig = { http: { routers: {}, services: {}, middlewares: {} } };
+  const geographicRoutes = new Map<string, {
+    hosts: Set<string>; predicates: string[]; entryPoints: string[]; tls: unknown;
+  }>();
 
   for (const group of groups) {
     if (!group.entries.length || !group.entries[0].ports.length || !group.domain) continue;
@@ -337,6 +348,42 @@ export function configForRouteGroups(groups: RouteGroup[], globalOidcEnabled: bo
       globalOidcEnabled,
     );
     const generated = labelsToDynamicConfig(labels);
+    if (group.networkPolicies) {
+      const policies = group.networkPolicies;
+      const geographic = policies.some(hasGeographicRules);
+      const policyKey = geographic ? JSON.stringify(policies) : '';
+      for (const [name, router] of Object.entries(generated.http.routers)) {
+        if (name.endsWith('-secure-ws')) continue; // covered by the higher-priority 443 denial route
+        if (geographic) {
+          const key = JSON.stringify([policyKey, router.entryPoints, router.tls]);
+          let routes = geographicRoutes.get(key);
+          if (!routes) {
+            routes = {
+              hosts: new Set(),
+              predicates: cachedGeographicPredicates(policyKey, policies, geography),
+              entryPoints: router.entryPoints,
+              tls: router.tls,
+            };
+            geographicRoutes.set(key, routes);
+          }
+          routes.hosts.add(router.rule);
+          continue;
+        }
+        const rule = networkDenialRule(router.rule, policies);
+        if (!rule) continue;
+        // Keep the normal host router for allowed clients. The denial router
+        // wins over regular routes, legacy labels, and learning overlays.
+        const identity = JSON.stringify([group.domain, router.entryPoints]);
+        const denialName = 'rudder-network-deny-' + createHash('sha256').update(identity).digest('hex');
+        generated.http.routers[denialName] = {
+          rule,
+          entryPoints: router.entryPoints,
+          tls: router.tls,
+          priority: 1_000_000,
+          service: 'noop@internal',
+        };
+      }
+    }
 
     // Replicas: one service per entryPoint, one server per container. The labels
     // only ever describe a single backend; this is the part that makes
@@ -354,6 +401,22 @@ export function configForRouteGroups(groups: RouteGroup[], globalOidcEnabled: bo
     mergeInto(config, generated);
   }
 
+  for (const [key, { hosts, predicates, entryPoints, tls }] of geographicRoutes) {
+    const identity = createHash('sha256').update(key).digest('hex');
+    const rules = [...hosts].sort();
+    for (let offset = 0; offset < rules.length; offset += 32) {
+      const hostRule = rules.slice(offset, offset + 32).join(' || ');
+      for (const [shard, predicate] of predicates.entries()) {
+        config.http.routers[`rudder-network-geo-${identity}-${offset}-${shard}`] = {
+          rule: predicate ? `(${hostRule}) && (${predicate})` : hostRule,
+          entryPoints,
+          tls,
+          priority: 1_000_000,
+          service: 'noop@internal',
+        };
+      }
+    }
+  }
   return config;
 }
 
@@ -368,8 +431,9 @@ export function assembleWorkerConfig(
   groups: RouteGroup[],
   globalOidcEnabled: boolean,
   globalOidcMiddleware?: DynamicConfig | null,
+  geography?: GeographicIndex,
 ): ServedConfig {
-  const config = configForRouteGroups(groups, globalOidcEnabled);
+  const config = configForRouteGroups(groups, globalOidcEnabled, geography);
   if (globalOidcMiddleware) mergeInto(config, globalOidcMiddleware);
   return pruneEmptySections(config);
 }
@@ -433,7 +497,10 @@ export function containerRoutes(container: {
  * it through a second query would be a second definition of "which applications
  * are routed here" to keep in step.
  */
-export async function routeGroupsForWorker(workerId: string): Promise<RouteGroup[]> {
+export async function routeGroupsForWorker(
+  workerId: string,
+  networkPolicy: NetworkPolicy | null = null,
+): Promise<RouteGroup[]> {
   // Imported lazily so the pure generators above stay usable from tests and
   // from modules that must not open the database.
   const [{ db }, { applications, containers }, { and, eq }] = await Promise.all([
@@ -460,6 +527,21 @@ export async function routeGroupsForWorker(workerId: string): Promise<RouteGroup
     )
     .all();
 
+  // Some legacy deployments share a router name. Keep each application's
+  // backends and policy on its own router even when their normalized names match.
+  const groupIdentity = (appId: string, storedName: string, domain: string) =>
+    JSON.stringify([appId, storedName, domain]);
+  const routerOwners = new Map<string, string>();
+  const ambiguousNames = new Set<string>();
+  for (const { app, container } of rows) {
+    if (!container.routerName || !container.domain || !container.exposedPort) continue;
+    const name = routerName(container.routerName);
+    const identity = groupIdentity(app.id, container.routerName, container.domain);
+    const owner = routerOwners.get(name);
+    if (owner && owner !== identity) ambiguousNames.add(name);
+    routerOwners.set(name, identity);
+  }
+
   const byRouter = new Map<string, RouteGroup>();
   const invalidAuthApps = new Set<string>();
   for (const { app, container } of rows) {
@@ -474,7 +556,11 @@ export async function routeGroupsForWorker(workerId: string): Promise<RouteGroup
     // holds for every row old and new. Grouping by each route's own name would
     // put an application's second port in its own group and lose the ordering
     // the entryPoint assignment depends on.
-    const existing = byRouter.get(container.routerName);
+    const routerBase = ambiguousNames.has(routerName(container.routerName))
+      ? 'rudder-route-' + createHash('sha256')
+        .update(groupIdentity(app.id, container.routerName, container.domain)).digest('hex').slice(0, 32)
+      : container.routerName;
+    const existing = byRouter.get(routerBase);
     if (existing) {
       // A replica. It adds a server to each of the group's routers rather than
       // a router of its own.
@@ -492,8 +578,8 @@ export async function routeGroupsForWorker(workerId: string): Promise<RouteGroup
       console.warn(`[routing] Withholding routes for application ${app.id}: ${error.message}`);
       continue;
     }
-    byRouter.set(container.routerName, {
-      routerBase: container.routerName,
+    byRouter.set(routerBase, {
+      routerBase,
       domain: container.domain,
       entries: routes.map((route, index) => ({
         key: routeKey(index),
@@ -509,6 +595,7 @@ export async function routeGroupsForWorker(workerId: string): Promise<RouteGroup
       // `generateTraefikLabelsForApp` as `undefined`, which is not the same
       // statement, so a public compose app had global OIDC attached anyway.
       middlewareOpts,
+      networkPolicies: [networkPolicy, app.adminNetworkPolicy, app.teamNetworkPolicy],
     });
   }
 
@@ -526,7 +613,7 @@ export async function buildWorkerDynamicConfig(workerId: string): Promise<Served
   const worker = await db.select().from(workers).where(eq(workers.id, workerId)).get();
   if (!worker) throw new Error(`Worker ${workerId} not found`);
 
-  const groups = await routeGroupsForWorker(workerId);
+  const groups = await routeGroupsForWorker(workerId, worker.networkPolicy);
 
   const globalOidcConfigured = !!(
     worker.oidcEnabled && worker.oidcProviderUrl && worker.oidcClientId &&
@@ -566,5 +653,7 @@ export async function buildWorkerDynamicConfig(workerId: string): Promise<Served
     }
   }
 
-  return assembleWorkerConfig(groups, globalOidcConfigured, globalOidcMiddleware);
+  const geography = groups.some((group) => group.networkPolicies?.some(hasGeographicRules))
+    ? (await geographicDataset())?.index : undefined;
+  return assembleWorkerConfig(groups, globalOidcConfigured, globalOidcMiddleware, geography);
 }

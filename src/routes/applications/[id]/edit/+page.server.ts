@@ -8,6 +8,7 @@ import {
   userTeams as allUserTeams,
 } from '#lib/server/auth.ts';
 import { assertDomainAvailable, withApplicationDomainWrite } from '#lib/server/domains.ts';
+import { CONTROL_PLANE_ROUTING_REQUIRED } from '#lib/network-access.ts';
 import { InvalidAppOidcConfig, normalizeTokenHeader, parseAppOidcConfig, tokenHeadersError } from '#lib/server/oidc.ts';
 import { DEFAULT_HEALTH_TIMEOUT_S } from '#lib/server/generations.ts';
 import { imageReferenceError } from '#lib/server/image-reference.ts';
@@ -351,11 +352,20 @@ export const actions = {
       nextTeamId = teamId;
     }
 
+    let networkPolicyConflict = false;
     const reservationConflict = await withApplicationDomainWrite({
       ...app, name, workerId, domain, manifest, environment, restartPolicy,
       healthcheck, exposedPorts: serializeExposedPorts(exposedPorts),
-    }, async () => {
-    await db
+    }, async () => db.transaction((tx) => {
+    const current = tx.select().from(applications).where(eq(applications.id, params.id)).get();
+    if (current && workerId !== current.workerId && (current.adminNetworkPolicy || current.teamNetworkPolicy)) {
+      const target = tx.select({ mode: workers.routingMode }).from(workers).where(eq(workers.id, workerId)).get();
+      if (target?.mode !== 'http') {
+        networkPolicyConflict = true;
+        return;
+      }
+    }
+    tx
       .update(applications)
       .set({
         name,
@@ -390,8 +400,9 @@ export const actions = {
         gitDockerfile: gitDockerfile || null,
         updatedAt: new Date(),
       })
-      .where(eq(applications.id, params.id));
-    });
+      .where(eq(applications.id, params.id)).run();
+    }));
+    if (networkPolicyConflict) return fail(409, { error: CONTROL_PLANE_ROUTING_REQUIRED });
     if (reservationConflict) return fail(400, { error: reservationConflict });
 
     throw redirect(303, `/applications/${params.id}`);

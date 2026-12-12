@@ -305,6 +305,57 @@ SvelteKit Server (Bun runtime with Node adapter)
 - Access logs rotated daily (logrotate, 14-day retention)
 - Traefik dashboard protected with mTLS (same as Podman API)
 
+### Recent traffic sources
+
+**Application → Firewall** shows sources for the application's deployed hostnames.
+**Worker → Network access** shows worker-wide traffic or traffic for the app selected
+in that view. Observations come from the latest 2 MiB of the current Traefik access
+log on each relevant worker. First seen, last seen, and request totals describe that
+sample. Use **Allow** or **Deny** to edit an observed address or CIDR and add it to the
+draft. **Save rules** publishes the draft through control-plane routing.
+
+For country and network-provider labels, put
+[MaxMind-compatible GeoIP databases](https://dev.maxmind.com/geoip/geolite2-free-geolocation-data/)
+in the control plane data directory's `geoip` subdirectory. With Docker Compose,
+this directory is `/app/data/geoip` in the Rudder container.
+
+- `GeoLite2-Country.mmdb` or `GeoLite2-City.mmdb` for country. Rudder can also use
+  the DB-IP City Lite database it downloads for geographic rules.
+- `GeoLite2-ASN.mmdb` for the autonomous system and its organization
+
+Replace refreshed files atomically. Rudder opens the new version on the next traffic
+read. IP lookups run locally, and missing databases leave the traffic list and
+rule editor available.
+
+### Country and region rules
+
+Enter country codes such as `CZ`, recognized subdivision codes such as `US-CA`,
+or country-qualified subdivision names such as `AU:New South Wales` in the
+allow or deny location fields under **Firewall → Network access** or **Worker →
+Network access**. These rules require control-plane routing. A worker rule
+overrides administrator application rules, which override application team rules.
+Within a policy, a deny match wins over an allow match across both the IP and
+location lists. Enable **Deny addresses that match no IP or location rule in this
+policy** to allow only the listed locations and IP ranges at that scope.
+
+Rudder downloads the public [DB-IP City Lite database](https://db-ip.com/db/download/ip-to-city-lite)
+on the control plane at startup and checks daily for a new monthly release.
+This requires outbound HTTPS to `download.db-ip.com`. A configured
+`geoip/GeoLite2-City.mmdb` in the Rudder data directory takes precedence as a
+local override. DB-IP data is provided under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+Subdivision names reflect the dataset's coverage. Rudder recognizes ISO codes
+where the data supplies a code or the name maps to a known code.
+
+Rudder keeps the last usable database on a failed refresh. If a protected app
+has no usable database, its ingress denies requests until data is available or
+the location rules are removed. If a database update loses the ranges for a
+saved deny location, that policy denies all addresses at its scope until the
+location resolves or the rule is updated.
+
+Rudder uses native Traefik source IP rules. Geolocation estimates the location of
+the address seen by Traefik, which can be a proxy or VPN exit address. An IP with
+no geographic record falls through to explicit IP and unmatched-address rules.
+
 ### Reviewing a CrowdSec tuning proposal
 
 On a learning-enabled application, use **Firewall → Learning session** to

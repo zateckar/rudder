@@ -3,6 +3,7 @@ import { and, eq } from 'drizzle-orm';
 import { db } from '#lib/db/index.ts';
 import { workers } from '#lib/db/schema.ts';
 import { buildWorkerDynamicConfig } from './traefik-config';
+import { geographyRevision } from './geoip-policy-data';
 import { CONVERGENCE_POLL_MS, CUTOVER_CONVERGENCE_TIMEOUT_MS } from './generations';
 
 export function routingHash(body: string): string {
@@ -10,15 +11,20 @@ export function routingHash(body: string): string {
 }
 
 /** A content snapshot is only valid if no cutover committed while it was built. */
-export async function routingSnapshot(workerId: string): Promise<{ body: string; hash: string; revision: number }> {
+export async function routingSnapshot(workerId: string): Promise<{
+  body: string; hash: string; revision: number; geoRevision: number;
+}> {
   for (let attempt = 0; attempt < 3; attempt++) {
+    const geoRevision = geographyRevision();
     const before = db.select({ revision: workers.routingRevision }).from(workers)
       .where(eq(workers.id, workerId)).get();
     if (!before) throw new Error(`Worker ${workerId} not found`);
     const body = JSON.stringify(await buildWorkerDynamicConfig(workerId));
     const after = db.select({ revision: workers.routingRevision }).from(workers)
       .where(eq(workers.id, workerId)).get();
-    if (after?.revision === before.revision) return { body, hash: routingHash(body), revision: before.revision };
+    if (after?.revision === before.revision && geoRevision === geographyRevision()) {
+      return { body, hash: routingHash(body), revision: before.revision, geoRevision };
+    }
   }
   throw new Error('Routing configuration changed while being assembled');
 }
@@ -28,7 +34,10 @@ export async function expectedRoutingHash(workerId: string): Promise<string> {
 }
 
 /** No await between the final revision check and the write: cutover cannot interleave. */
-export function acknowledgeRoutingSnapshot(workerId: string, snapshot: { hash: string; revision: number }): boolean {
+export function acknowledgeRoutingSnapshot(
+  workerId: string, snapshot: { hash: string; revision: number; geoRevision?: number },
+): boolean {
+  if (snapshot.geoRevision !== undefined && snapshot.geoRevision !== geographyRevision()) return false;
   const result = db.update(workers).set({ configAppliedHash: snapshot.hash, lastSeenAt: new Date() })
     .where(and(eq(workers.id, workerId), eq(workers.routingRevision, snapshot.revision)))
     .returning({ id: workers.id }).get();

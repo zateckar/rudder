@@ -7,10 +7,11 @@
   import { showToast } from '#lib/client/toast.svelte.ts';
   import { confirmAction } from '#lib/client/dialog.svelte.ts';
   import AppsecMatches from '#lib/components/AppsecMatches.svelte';
+  import NetworkAccess from '#lib/components/NetworkAccess.svelte';
 
   let { data } = $props();
 
-  let activeTab = $state<'overview' | 'metrics' | 'events' | 'containers' | 'images' | 'networks' | 'traefik' | 'crowdsec' | 'terminal' | 'settings'>('overview');
+  let activeTab = $state<'overview' | 'metrics' | 'events' | 'containers' | 'images' | 'networks' | 'traefik' | 'crowdsec' | 'network-access' | 'terminal' | 'settings'>('overview');
   let systemInfo = $state<any>(null);
   let loadingInfo = $state(false);
 
@@ -1486,6 +1487,7 @@
     <button class:active={activeTab === 'networks'} onclick={() => switchTab('networks')} title="Networks on this worker">Networks</button>
     <button class:active={activeTab === 'traefik'} onclick={() => switchTab('traefik')} title="Traefik reverse proxy">Traefik</button>
     <button class:active={activeTab === 'crowdsec'} onclick={() => switchTab('crowdsec')} title="CrowdSec WAF and IPS">CrowdSec</button>
+    <button class:active={activeTab === 'network-access'} onclick={() => switchTab('network-access')}>Network access</button>
     <button class:active={activeTab === 'terminal'} onclick={() => switchTab('terminal')} title="Interactive host terminal">Terminal</button>
     <button class:active={activeTab === 'settings'} onclick={() => switchTab('settings')} title="Worker settings and OIDC">Settings</button>
   </div>
@@ -2129,6 +2131,10 @@
     {/if}
 
   <!-- CrowdSec tab -->
+  {:else if activeTab === 'network-access'}
+    {#key data.worker.id}
+      <NetworkAccess endpoint={`/api/workers/${data.worker.id}/network-access`} />
+    {/key}
   {:else if activeTab === 'crowdsec'}
     {#if crowdsecLoading}
       <div class="section"><p class="loading">Loading CrowdSec data…</p></div>

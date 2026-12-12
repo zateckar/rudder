@@ -9,7 +9,7 @@
   import { DEFAULT_IMAGE_UPDATE_INTERVAL_MINUTES } from '#lib/image-update-settings.ts';
   import type { EnvVar, PortMapping, VolumeMount } from '#lib/components/form/types.ts';
 
-  let { data } = $props();
+  let { data, form } = $props();
   let loading = $state(false);
 
   const app = $derived(data.application);
@@ -196,6 +196,9 @@
       };
     }}
   >
+    {#if form?.error}
+      <p class="form-error" role="alert">{form.error}</p>
+    {/if}
     <!-- ── Basic details ─────────────────────────────────────────────────── -->
     <div class="form-section">
       <h2>Application Details</h2>
@@ -760,6 +763,10 @@
 
   .error-text {
     color: var(--text-secondary);
+  }
+
+  .form-error {
+    color: var(--text-danger, var(--text-primary));
   }
 
   .oidc-config {

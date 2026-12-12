@@ -221,6 +221,11 @@ if (!(globalThis as any).__recoveryRan) {
     .catch((e) => console.error('[recover] Failed to run startup recovery:', e));
 }
 
+// ── Geographic database refresh ─────────────────────────────────────────────
+import('#lib/server/geoip-policy-data.ts')
+  .then(({ startGeographicRefresh }) => startGeographicRefresh())
+  .catch((e) => console.error('[geoip] Failed to start database refresh:', e));
+
 // ── Background metrics collection ────────────────────────────────────────────
 // Guard against re-initialization (e.g. HMR hot reloads in dev)
 if (!(globalThis as any).__metricsStarted) {
