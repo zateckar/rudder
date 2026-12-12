@@ -290,3 +290,33 @@ describe('containerToPod', () => {
     expect(pod.spec.containers[0].name).toBe(pod.metadata.name);
   });
 });
+
+describe('parseDeploymentBody — name and domain types', () => {
+  const body = (metadata: Record<string, unknown>) => ({
+    metadata,
+    spec: { template: { spec: { containers: [{ image: 'nginx:1.25' }] } } },
+  });
+
+  test('refuses a metadata.name that is not a string instead of coercing it', () => {
+    // A regex test turns ['web'] into "web"; the array must not get through.
+    expect(() => parseDeploymentBody(body({ name: ['web'] }))).toThrow(/metadata\.name must start/);
+    expect(() => parseDeploymentBody(body({ name: { toString: () => 'web' } }))).toThrow(/metadata\.name must start/);
+    expect(parseDeploymentBody(body({ name: 'web' })).name).toBe('web');
+  });
+
+  test('refuses a non-string rudder.dev/domain with a validation error, not a crash', () => {
+    for (const domain of [['shop.example.com'], 42, { host: 'x' }, true]) {
+      expect(() =>
+        parseDeploymentBody(body({ name: 'shop', annotations: { 'rudder.dev/domain': domain } })),
+      ).toThrow(/rudder\.dev\/domain must be a hostname string/);
+    }
+  });
+
+  test('refuses a malformed string domain and accepts a plain one', () => {
+    expect(() =>
+      parseDeploymentBody(body({ name: 'shop', annotations: { 'rudder.dev/domain': 'a`) || Host(`b' } })),
+    ).toThrow(/rudder\.dev\/domain: /);
+    expect(parseDeploymentBody(body({ name: 'shop', annotations: { 'rudder.dev/domain': 'shop.example.com' } })).domain)
+      .toBe('shop.example.com');
+  });
+});

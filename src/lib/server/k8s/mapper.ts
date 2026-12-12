@@ -13,6 +13,7 @@ import {
 import { parseAppsecRules, parseRuleList, type AppsecRuleId } from '../appsec';
 import { firstRuleRefusal } from '#lib/appsec-rules.ts';
 import { k8sPodTemplate } from '../kubernetes';
+import { domainFormatError } from '../domains';
 
 // ── Path matching utility ──────────────────────────────────────
 
@@ -513,8 +514,10 @@ export function parseDeploymentBody(body: any): {
   appsecDisabledRules?: AppsecRuleId[] | null;
 } {
   const name = body.metadata?.name;
-  if (!name) throw new Error('metadata.name is required');
-  if (!/^[a-z][a-z0-9-]*$/.test(name)) {
+  if (name === undefined || name === null || name === '') throw new Error('metadata.name is required');
+  // The string check comes first: a regex test coerces an array such as
+  // ['web'] to "web", which would pass and then store an array as the name.
+  if (typeof name !== 'string' || !/^[a-z][a-z0-9-]*$/.test(name)) {
     throw new Error(
       'metadata.name must start with a lowercase letter and contain only lowercase letters, numbers, and hyphens',
     );
@@ -573,6 +576,17 @@ export function parseDeploymentBody(body: any): {
     if (refusal) throw new Error(refusal);
   }
 
+  // Checked here rather than left to the domain write path, where a non-string
+  // reaches `domainFormatError` and throws, which the client sees as a 500.
+  const domainAnnotation = body.metadata?.annotations?.['rudder.dev/domain'];
+  if (domainAnnotation !== undefined) {
+    if (typeof domainAnnotation !== 'string') {
+      throw new Error('rudder.dev/domain must be a hostname string, for example "app.example.com"');
+    }
+    const malformed = domainFormatError(domainAnnotation);
+    if (malformed) throw new Error(`rudder.dev/domain: ${malformed}`);
+  }
+
   const restartPolicy =
     template?.restartPolicy === 'Never'
       ? 'no'
@@ -589,7 +603,7 @@ export function parseDeploymentBody(body: any): {
     restartPolicy,
     type: 'k8s',          // Treat kubectl-applied deployments as k8s type
     workerAnnotation: body.metadata?.annotations?.['rudder.dev/worker'],
-    domain: body.metadata?.annotations?.['rudder.dev/domain'],
+    domain: domainAnnotation,
     description:
       body.metadata?.annotations?.['rudder.dev/description'] ||
       body.metadata?.annotations?.['description'],
