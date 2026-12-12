@@ -9,6 +9,7 @@ import { getSessionIdFromCookies, validateSession } from '#lib/auth/index.ts';
 import { AUDITED_READS, classifyRequest, isAuditable } from '#lib/server/audit.ts';
 import { touchApiKey } from '#lib/server/api-keys.ts';
 import { hashKey } from '#lib/server/encryption.ts';
+import { crossOriginWriteRefused } from '#lib/server/cross-origin.ts';
 import { recoverInterruptedDeploys } from '#lib/server/recover.ts';
 import { migrateLegacyOidcAtStartup } from '#lib/server/oidc-identity.ts';
 
@@ -116,6 +117,12 @@ const authentication: Handle = async ({ event, resolve }) => {
     }
   }
   event.locals.auth ??= null;
+
+  if (userId && crossOriginWriteRefused(event.request, event.url)) {
+    return new Response(JSON.stringify({ error: 'Cross-origin request refused' }), {
+      status: 403, headers: { 'Content-Type': 'application/json' },
+    });
+  }
 
   // Bearer token auth via API keys (for K8s-compatible API and programmatic access)
   if (!userId) {
