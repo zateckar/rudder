@@ -449,8 +449,11 @@ const LOG_MAX_BYTES = 16 * 1024 * 1024;
 /**
  * Output kept from one exec. A command that prints more is cut off, so a
  * `yes` or a runaway log cannot grow the control plane's memory without bound.
+ * Generous by default because internal callers parse the whole output (a busy
+ * worker's `cscli decisions list` runs to megabytes); the user-facing exec
+ * route asks for less.
  */
-const EXEC_MAX_OUTPUT_BYTES = 4 * 1024 * 1024;
+const EXEC_MAX_OUTPUT_BYTES = 64 * 1024 * 1024;
 /**
  * Wall-clock bound on one exec's output. A command that is still running when
  * it expires is abandoned; Podman offers no signal for an exec, so it is not

@@ -4,6 +4,8 @@ import { withPodman } from '#lib/server/podman-client.ts';
 import { requireContainer, route } from '#lib/server/auth.ts';
 
 const SHELL = '/bin/sh';
+/** Output returned from one command run through this route. */
+const USER_EXEC_MAX_OUTPUT_BYTES = 4 * 1024 * 1024;
 
 /**
  * The shell named as a whole path, not as the beginning of a longer one.
@@ -52,7 +54,10 @@ export const POST: RequestHandler = route(async (event) => {
     // what anyone typing `grep x | wc -l` expects. Splitting on whitespace and
     // exec'ing argv directly passed `&&`, `|` and `>` to the program as literal
     // arguments, which fails silently and confusingly.
-    let result = await client.execContainerHttp(container.containerId, [SHELL, '-c', command]);
+    // A team member's command, so the tighter cap: its output is returned whole
+    // in one JSON response.
+    const limits = { maxOutputBytes: USER_EXEC_MAX_OUTPUT_BYTES };
+    let result = await client.execContainerHttp(container.containerId, [SHELL, '-c', command], limits);
     let shell: string | null = SHELL;
 
     // Distroless and scratch images have no shell at all. Fall back to argv, so
@@ -63,6 +68,7 @@ export const POST: RequestHandler = route(async (event) => {
       result = await client.execContainerHttp(
         container.containerId,
         command.trim().split(/\s+/),
+        limits,
       );
     }
 
