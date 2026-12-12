@@ -7,6 +7,7 @@ import { AuthorizationError, requireUser, route } from '#lib/server/auth.ts';
 import { withPodman } from '#lib/server/podman-client.ts';
 import { registryVolumeName } from '#lib/server/volumes.ts';
 import { withLock, workerDeployLock } from '#lib/server/locks.ts';
+import { parseJsonBody, schemas } from '#lib/server/validation.ts';
 
 /**
  * Resolve a volume the caller may act on.
@@ -53,11 +54,38 @@ export const GET: RequestHandler = route(async (event) => {
   return json(await requireVolume(event, event.params.id!));
 });
 
+/**
+ * The creation rules, for the fields an edit may change. The owning team is
+ * left out: moving a volume between teams is not an edit this route offers.
+ */
+const updateVolumeBody = schemas.createVolume.omit({ teamId: true }).partial();
+
 export const PATCH: RequestHandler = route(async (event) => {
   const volumeId = event.params.id!;
-  await requireVolume(event, volumeId);
+  const volume = await requireVolume(event, volumeId);
 
-  const body = await event.request.json();
+  // Unvalidated before, so a body could set a name no creation would accept.
+  const body = await parseJsonBody(event.request, updateVolumeBody);
+
+  // A rename changes the Podman volume name (`rudder-<app8>-<name>`). The next
+  // deploy would then mount a new, empty volume where the application had its
+  // data, and the old one would be left behind. Refused while anything mounts
+  // this row, so the rename cannot happen by accident.
+  if (body.name !== undefined && body.name !== volume.name) {
+    const mounted = await applicationsMounting(volume.id);
+    if (mounted.length > 0) {
+      return json(
+        {
+          error:
+            `"${volume.name}" is mounted by ${mounted.map((app) => app.name).join(', ')}. ` +
+            `Renaming it would make the next deploy mount an empty volume in its place, ` +
+            `so detach it from those applications first.`,
+        },
+        { status: 409 },
+      );
+    }
+  }
+
   const allowedFields = ['name', 'containerPath', 'sizeLimit', 'workerId'] as const;
   const updates: Record<string, any> = { updatedAt: new Date() };
 
@@ -145,25 +173,33 @@ export const DELETE: RequestHandler = route(async (event) => {
  * `volumes.worker_id`, which is advisory — "Any worker" is a valid value — while
  * the volume itself exists wherever the application that mounts it was deployed.
  */
+/** Applications whose declared volumes include this registry row. */
+async function applicationsMounting(
+  volumeId: string,
+): Promise<{ id: string; name: string; workerId: string | null }[]> {
+  const apps = await db
+    .select({ id: applications.id, name: applications.name, workerId: applications.workerId, volumes: applications.volumes })
+    .from(applications)
+    .all();
+  return apps.filter((app) => declaresVolume(app.volumes, volumeId));
+}
+
+function declaresVolume(stored: string | null, volumeId: string): boolean {
+  if (!stored) return false;
+  try {
+    const declared = JSON.parse(stored);
+    return Array.isArray(declared) && declared.some((e) => (e as { volumeId?: string })?.volumeId === volumeId);
+  } catch {
+    return false;
+  }
+}
+
 async function podmanTargetsFor(
   volume: typeof volumes.$inferSelect,
 ): Promise<{ worker: typeof workers.$inferSelect; podmanName: string }[]> {
-  const apps = await db
-    .select({ id: applications.id, workerId: applications.workerId, volumes: applications.volumes })
-    .from(applications)
-    .all();
-
   const targets: { workerId: string; podmanName: string }[] = [];
-  for (const app of apps) {
-    if (!app.workerId || !app.volumes) continue;
-    let declared: unknown;
-    try {
-      declared = JSON.parse(app.volumes);
-    } catch {
-      continue;
-    }
-    if (!Array.isArray(declared)) continue;
-    if (!declared.some((e) => (e as { volumeId?: string })?.volumeId === volume.id)) continue;
+  for (const app of await applicationsMounting(volume.id)) {
+    if (!app.workerId) continue;
     targets.push({ workerId: app.workerId, podmanName: registryVolumeName(app.id, volume.name) });
   }
 
