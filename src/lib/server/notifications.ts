@@ -44,12 +44,75 @@ const SEVERITY_EMOJI: Record<string, string> = {
  */
 const SEND_TIMEOUT_MS = 10_000;
 
+/**
+ * Channel types a user may create or switch to. Email is not listed: nothing
+ * delivers it, and a channel that cannot deliver must not claim to.
+ */
+export const CREATABLE_CHANNEL_TYPES = ['webhook', 'slack'] as const;
+
+/** Why a channel type cannot be used, or null when it can. */
+export function channelTypeError(type: unknown): string | null {
+  if (CREATABLE_CHANNEL_TYPES.includes(type as any)) return null;
+  return type === 'email'
+    ? 'Email notifications are not available yet — Rudder has no SMTP support. Use a webhook or Slack channel.'
+    : 'type must be webhook or slack';
+}
+
+/**
+ * Why a URL cannot be posted to, or null when it can. Only the scheme is
+ * checked. Channels are admin-configured and internal webhook hosts are
+ * legitimate, so private addresses are deliberately allowed.
+ */
+export function webhookUrlError(url: unknown): string | null {
+  if (typeof url !== 'string' || !url.trim()) return 'A webhook URL is required.';
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return 'The webhook URL is not a valid URL.';
+  }
+  return parsed.protocol === 'http:' || parsed.protocol === 'https:'
+    ? null
+    : 'The webhook URL must use http or https.';
+}
+
+/**
+ * Why a channel's config cannot work, or null. Slack keeps its URL under
+ * `webhookUrl`, webhooks under `url`. Other types are not checked, because they
+ * cannot be delivered anyway.
+ */
+export function channelConfigError(type: string, config: unknown): string | null {
+  if (type !== 'webhook' && type !== 'slack') return null;
+  const fields = config && typeof config === 'object' ? config as Record<string, unknown> : {};
+  return webhookUrlError(type === 'slack' ? fields.webhookUrl : fields.url);
+}
+
+/** How much of a failed response body reaches the log. Enough to read an error, not a dump of whatever an endpoint returns. */
+const LOG_BODY_LIMIT = 300;
+
+/** The status and the start of the body of a failed response, for the log. */
+async function failureDetail(res: Response): Promise<string> {
+  const text = await res.text().catch(() => '');
+  const excerpt = text.length > LOG_BODY_LIMIT ? `${text.slice(0, LOG_BODY_LIMIT)}…` : text;
+  // A redirect is refused rather than followed. Say so, or it reads as a mystery.
+  const redirect = res.status >= 300 && res.status < 400 ? ' (redirects are not followed)' : '';
+  return `${res.status}${redirect}: ${excerpt}`;
+}
+
 /** `fetch` that cannot outlive the collection cycle it runs inside. */
 async function postJson(url: string, headers: Record<string, string>, body: unknown) {
+  // Checked again at send time: rows written before the routes validated URLs
+  // still exist, and fetch would otherwise accept any scheme it knows.
+  const problem = webhookUrlError(url);
+  if (problem) throw new Error(problem);
+
   return fetch(url, {
     method: 'POST',
     headers,
     body: JSON.stringify(body),
+    // Manual, so a redirect is a failure. Following one would send the payload,
+    // and the headers the channel was configured with, to a host nobody chose.
+    redirect: 'manual',
     signal: AbortSignal.timeout(SEND_TIMEOUT_MS),
   });
 }
@@ -117,7 +180,7 @@ async function sendWebhook(
   });
 
   if (!res.ok) {
-    console.error(`[notifications] Webhook "${channelName}" returned ${res.status}: ${await res.text().catch(() => '')}`);
+    console.error(`[notifications] Webhook "${channelName}" returned ${await failureDetail(res)}`);
     return false;
   }
 
@@ -158,7 +221,7 @@ async function sendSlack(
   );
 
   if (!res.ok) {
-    console.error(`[notifications] Slack "${channelName}" returned ${res.status}: ${await res.text().catch(() => '')}`);
+    console.error(`[notifications] Slack "${channelName}" returned ${await failureDetail(res)}`);
     return false;
   }
 

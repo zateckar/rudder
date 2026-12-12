@@ -17,6 +17,7 @@ import type { RequestHandler } from './$types';
 import { db } from '#lib/db/index.ts';
 import { notificationChannels } from '#lib/db/schema.ts';
 import { requireAdminUser, route } from '#lib/server/auth.ts';
+import { channelConfigError, channelTypeError } from '#lib/server/notifications.ts';
 
 export const GET: RequestHandler = route(async (event) => {
   requireAdminUser(event);
@@ -42,34 +43,30 @@ export const POST: RequestHandler = route(async (event) => {
     return json({ error: 'name, type, and config are required' }, { status: 400 });
   }
 
-  // `email` is deliberately not creatable. The schema and the dispatcher both
-  // still know the type — rows created before this exist — but there is no SMTP
-  // path behind it, so a new email channel could only ever fail to deliver. It
-  // used to be offered, accepted, and reported as sent; see `sendEmail`.
-  if (!['webhook', 'slack'].includes(type)) {
-    return json(
-      {
-        error:
-          type === 'email'
-            ? 'Email notifications are not available yet — Rudder has no SMTP support. Use a webhook or Slack channel.'
-            : 'type must be webhook or slack',
-      },
-      { status: 400 },
-    );
-  }
+  // `email` is deliberately not creatable. See `channelTypeError`, which is
+  // shared with PATCH so the two cannot disagree about it.
+  const typeError = channelTypeError(type);
+  if (typeError) return json({ error: typeError }, { status: 400 });
 
   // Validate config is valid JSON (or already an object)
   let configStr: string;
+  let parsedConfig: unknown;
   if (typeof config === 'string') {
     try {
-      JSON.parse(config);
+      parsedConfig = JSON.parse(config);
       configStr = config;
     } catch {
       return json({ error: 'config must be valid JSON' }, { status: 400 });
     }
   } else {
+    parsedConfig = config;
     configStr = JSON.stringify(config);
   }
+
+  // Refused here rather than discovered at the first alert, which is when a
+  // channel with no URL would otherwise say so.
+  const configError = channelConfigError(type, parsedConfig);
+  if (configError) return json({ error: configError }, { status: 400 });
 
   const now = new Date();
   const id = crypto.randomUUID();

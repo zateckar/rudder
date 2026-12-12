@@ -5,6 +5,7 @@ import { db } from '#lib/db/index.ts';
 import { notificationChannels } from '#lib/db/schema.ts';
 import { eq } from 'drizzle-orm';
 import { requireAdminUser, route } from '#lib/server/auth.ts';
+import { channelConfigError, channelTypeError } from '#lib/server/notifications.ts';
 
 export const PATCH: RequestHandler = route(async ({ params, request, locals }) => {
   requireAdminUser({ locals });
@@ -19,10 +20,11 @@ export const PATCH: RequestHandler = route(async ({ params, request, locals }) =
   const updates: Record<string, any> = { updatedAt: new Date() };
 
   if (body.name !== undefined) updates.name = body.name;
+  // Same check as POST. This route used to accept `email`, so a channel could be
+  // switched to a type that nothing delivers.
   if (body.type !== undefined) {
-    if (!['webhook', 'slack', 'email'].includes(body.type)) {
-      return json({ error: 'type must be webhook, slack, or email' }, { status: 400 });
-    }
+    const typeError = channelTypeError(body.type);
+    if (typeError) return json({ error: typeError }, { status: 400 });
     updates.type = body.type;
   }
   if (body.config !== undefined) {
@@ -36,6 +38,18 @@ export const PATCH: RequestHandler = route(async ({ params, request, locals }) =
     }
   }
   if (body.enabled !== undefined) updates.enabled = body.enabled;
+
+  // A type or config change must leave a channel that has somewhere to post.
+  // Checked against the row as it will be, since either field may come from
+  // what is already stored.
+  if (body.type !== undefined || body.config !== undefined) {
+    let effectiveConfig: unknown = null;
+    try {
+      effectiveConfig = JSON.parse(updates.config ?? existing.config);
+    } catch { /* a legacy row that is not JSON cannot post either */ }
+    const configError = channelConfigError(updates.type ?? existing.type, effectiveConfig);
+    if (configError) return json({ error: configError }, { status: 400 });
+  }
 
   await db.update(notificationChannels).set(updates).where(eq(notificationChannels.id, id));
 
