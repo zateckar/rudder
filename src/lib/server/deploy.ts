@@ -1434,8 +1434,16 @@ async function deployApplication(
       for (const row of superseded) await suppressContainerRestart(podmanClient, row);
       commitGenerationCutover(worker.id, [...newRowIds], previousActive.map((c) => c.id), deploymentId, app.id, 'running', rollback?.configuration);
       cutoverCommitted = true;
+      // Traffic has already moved to the new generation, so a failure restoring
+      // its restart policy must not fail a deploy that is serving. It is logged
+      // and boot recovery re-applies the intent; rolling the cutover back here
+      // would be the larger harm.
       for (const row of db.select().from(containers).where(inArray(containers.id, [...newRowIds])).all()) {
-        await restoreContainerRestart(podmanClient, row);
+        try {
+          await restoreContainerRestart(podmanClient, row);
+        } catch (e: any) {
+          console.warn(`[deploy] Restart policy for ${row.name} not restored after cutover:`, e.message);
+        }
       }
       const routingHash = await expectedRoutingHash(worker.id);
       if (previousActive.length) db.update(containers).set({ drainConfigHash: routingHash })
@@ -1580,13 +1588,18 @@ async function deployApplication(
       }
     }
 
-    // Mark deployment as failed, with the output that explains why.
+    // Mark deployment as failed, with the output that explains why. Past the
+    // cutover the new containers are the ones serving, so the row says so and
+    // records the digests they run; otherwise it reads as though nothing started.
     try {
       await db.update(deployments)
         .set({
           status: 'failed',
-          errorMessage: error.message,
+          errorMessage: cutoverCommitted
+            ? `The new generation was switched to and is serving, but the deploy did not finish: ${error.message}`
+            : error.message,
           failureLogs: capturedOutput,
+          ...(cutoverCommitted ? { imageDigest: serializeDigestRecord(deployedDigests) } : {}),
           finishedAt: new Date(),
         })
         .where(eq(deployments.id, deploymentId));
