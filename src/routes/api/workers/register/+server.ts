@@ -2,7 +2,7 @@ import { json } from '@sveltejs/kit';
 import { db } from '#lib/db/index.ts';
 import { workers } from '#lib/db/schema.ts';
 import { eq } from 'drizzle-orm';
-import { timingSafeEqual, createHash } from 'crypto';
+import { timingSafeEqual, createHash, createPrivateKey, X509Certificate } from 'crypto';
 import { decryptField, encryptField } from '#lib/server/encryption.ts';
 
 /** Compare two secrets without leaking length or content through timing. */
@@ -88,9 +88,27 @@ export async function POST({ request }: { request: Request }) {
     );
   }
 
+  // Parse before storing. These become the trust anchor and client credential for
+  // every later call to the worker, so a value that is not PEM must be refused
+  // here, not discovered on the first failed request.
+  try {
+    new X509Certificate(caCert);
+    new X509Certificate(clientCert);
+    createPrivateKey(clientKey);
+  } catch {
+    return json(
+      { error: 'caCert and clientCert must be PEM certificates and clientKey a PEM private key' },
+      { status: 400 },
+    );
+  }
+
+  // podmanApiUrl is deliberately not written here. Provisioning sets it to the
+  // mTLS hostname the firewall and the Traefik route actually serve
+  // (podman-api.<baseDomain>). This endpoint used to overwrite it with
+  // https://<hostname>:8443, a port nothing opens, so rotating credentials broke
+  // the connection they were meant to repair.
   await db.update(workers)
     .set({
-      podmanApiUrl: `https://${hostname}:8443`,
       podmanCaCert: caCert,
       podmanClientCert: clientCert,
       podmanClientKey: encryptField(clientKey),
