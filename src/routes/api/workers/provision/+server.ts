@@ -357,11 +357,22 @@ export const POST: RequestHandler = route(async (event) => {
           const hasCerts = !!(certs.caCert && certs.clientCert && certs.clientKey);
           const storedBouncerKey = certs.bouncerKey || bouncerKey;
 
-          if (hasCerts) {
-            console.log('mTLS certificates obtained from provisioning output');
-          } else {
-            console.warn('No mTLS certificates found in provisioning output - Podman API may not be secured');
+          // Without certificates the control plane cannot reach the Podman API
+          // afterwards, so "online" with no credentials is a worker Rudder cannot
+          // manage. Fail here instead of reporting success.
+          if (!hasCerts) {
+            console.error('No mTLS certificates found in provisioning output');
+            await db.update(workers).set({ status: 'error' }).where(eq(workers.id, workerId));
+            return json(
+              {
+                error:
+                  'Provisioning finished but its mTLS certificates could not be read from the worker, ' +
+                  'so Rudder cannot reach the Podman API. Check the provisioning output and provision again.',
+              },
+              { status: 500 },
+            );
           }
+          console.log('mTLS certificates obtained from provisioning output');
 
           if (storedBouncerKey) {
             console.log('CrowdSec bouncer key obtained');

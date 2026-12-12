@@ -909,6 +909,27 @@ describe('generateProvisioningScript', () => {
     expect(script).toContain('local SSH_PORT="2222"');
   });
 
+  describe('mTLS certificate step', () => {
+    const step = script.match(/^step_mtls_certs\(\) \{[\s\S]*?^\}$/m)?.[0] ?? '';
+
+    test('reissues the client certificate once it is inside 30 days of expiry', () => {
+      // A year-long certificate used to be emitted again, expired, on every run.
+      expect(step).toContain('openssl x509 -checkend "$RENEW_WINDOW"');
+      expect(step).toContain('RENEW_WINDOW=$((30 * 86400))');
+    });
+
+    test('checks each file on its own rather than keying the whole step on ca.key', () => {
+      expect(step).toContain('[ ! -s "$CERTS/client.crt" ]');
+      expect(step).toContain('[ ! -s "$CERTS/client.key" ]');
+      expect(step).toContain('[ ! -s "$CERTS/ca.crt" ]');
+    });
+
+    test('fails the step on an openssl error instead of discarding it', () => {
+      expect(step).not.toContain('2>/dev/null');
+      expect(step).toContain('-days 365 || return 1');
+    });
+  });
+
   describe('Podman API route', () => {
     test('requires a verified client certificate when there is a base domain', () => {
       const routing = blobFor('/etc/traefik/dynamic/podman-api.yml');

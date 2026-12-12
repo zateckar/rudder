@@ -395,37 +395,67 @@ FWEOF
 
 step_mtls_certs() {
   echo "--- 6. Generating mTLS certificates for Podman API security ---"
-  mkdir -p /etc/traefik/certs
-  chmod 700 /etc/traefik/certs
+  local CERTS=/etc/traefik/certs
+  mkdir -p "$CERTS"
+  chmod 700 "$CERTS"
 
-  # Skip generation if CA key already exists
-  if [ -f /etc/traefik/certs/ca.key ]; then
-    echo "mTLS certificates already exist, skipping generation"
-  else
-    # Generate CA key and certificate
-    openssl genrsa -out /etc/traefik/certs/ca.key 4096 2>/dev/null
-    openssl req -new -x509 -key /etc/traefik/certs/ca.key \
-      -out /etc/traefik/certs/ca.crt \
+  # The client certificate is issued for a year, so it is reissued once it is
+  # inside this window. An expired one makes every Podman API call fail, and
+  # re-provisioning used to hand back the same expired file.
+  local RENEW_WINDOW=$((30 * 86400))
+  local reissue=0
+
+  # Each file is checked on its own. Keying the whole step on ca.key alone let a
+  # run that failed half-way skip generation on every later run while still
+  # reporting success, and every openssl error used to be discarded.
+  if [ ! -s "$CERTS/ca.key" ] || [ ! -s "$CERTS/ca.crt" ]; then
+    echo "Creating mTLS certificate authority"
+    openssl genrsa -out "$CERTS/ca.key" 4096 || return 1
+    openssl req -new -x509 -key "$CERTS/ca.key" \
+      -out "$CERTS/ca.crt" \
       -days 3650 \
-      -subj "/CN=rudder-ca/O=Rudder/OU=Infrastructure" 2>/dev/null
-
-    # Generate client certificate for Rudder control plane
-    openssl genrsa -out /etc/traefik/certs/client.key 4096 2>/dev/null
-    openssl req -new -key /etc/traefik/certs/client.key \
-      -out /etc/traefik/certs/client.csr \
-      -subj "/CN=rudder-control-plane/O=Rudder/OU=ControlPlane" 2>/dev/null
-    openssl x509 -req \
-      -in /etc/traefik/certs/client.csr \
-      -CA /etc/traefik/certs/ca.crt \
-      -CAkey /etc/traefik/certs/ca.key \
-      -CAcreateserial \
-      -out /etc/traefik/certs/client.crt \
-      -days 365 2>/dev/null
-
-    chmod 600 /etc/traefik/certs/*.key
-    chmod 644 /etc/traefik/certs/*.crt
-    echo "mTLS certificates generated"
+      -subj "/CN=rudder-ca/O=Rudder/OU=Infrastructure" || return 1
+    # A new CA cannot have signed the client certificate it replaces.
+    reissue=1
   fi
+
+  if [ ! -s "$CERTS/client.key" ]; then
+    echo "Creating mTLS client key"
+    openssl genrsa -out "$CERTS/client.key" 4096 || return 1
+    reissue=1
+  fi
+
+  if [ $reissue -eq 0 ]; then
+    # `-checkend` exits non-zero when the certificate expires inside the window,
+    # and `verify` catches one that was signed by some other CA.
+    if [ ! -s "$CERTS/client.crt" ] \
+       || ! openssl x509 -checkend "$RENEW_WINDOW" -noout -in "$CERTS/client.crt" \
+       || ! openssl verify -CAfile "$CERTS/ca.crt" "$CERTS/client.crt" > /dev/null; then
+      echo "mTLS client certificate is missing, expiring or not signed by the CA: reissuing"
+      reissue=1
+    fi
+  fi
+
+  if [ $reissue -eq 1 ]; then
+    echo "Issuing mTLS client certificate for the control plane"
+    openssl req -new -key "$CERTS/client.key" \
+      -out "$CERTS/client.csr" \
+      -subj "/CN=rudder-control-plane/O=Rudder/OU=ControlPlane" || return 1
+    openssl x509 -req \
+      -in "$CERTS/client.csr" \
+      -CA "$CERTS/ca.crt" \
+      -CAkey "$CERTS/ca.key" \
+      -CAcreateserial \
+      -out "$CERTS/client.crt" \
+      -days 365 || return 1
+    rm -f "$CERTS/client.csr"
+  else
+    echo "mTLS certificates are present and valid for more than 30 days"
+  fi
+
+  chmod 600 "$CERTS"/*.key
+  chmod 644 "$CERTS"/*.crt
+  echo "mTLS certificates ready"
 }
 
 step_podman_api() {
