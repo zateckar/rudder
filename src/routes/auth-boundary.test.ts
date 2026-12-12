@@ -943,6 +943,43 @@ describe('page form actions', () => {
 
     expect(result.success).toBe(true);
   });
+
+  test('/templates page data carries no other team\'s applications or their fields', async () => {
+    // It held every application in the installation, whole, for anyone signed
+    // in: another team's environment and OIDC client secret included.
+    const { load } = await import('./templates/+page.server.ts');
+    const data: any = await load({ locals: member.locals, url: new URL('http://localhost/templates') });
+
+    expect(data.applications.some((app: any) => app.id === otherAppId)).toBe(false);
+    expect(JSON.stringify(data)).not.toContain('not-yours');
+    for (const app of data.applications) expect(Object.keys(app).sort()).toEqual(['id', 'name', 'teamId']);
+  });
+
+  test('/templates refuses a template\'s creator once they are not in its team', async () => {
+    // Being the creator was authority of its own, so leaving the team did not
+    // end the ability to publish the team's manifest and environment.
+    const { actions } = await import('./templates/+page.server.ts');
+    const templateId = crypto.randomUUID();
+    const now = new Date();
+    await db.insert(applicationTemplates).values({
+      id: templateId, name: 'left-team-template', teamId: otherTeamId, shared: false,
+      type: 'single', deploymentFormat: 'compose', manifest: 'image: nginx:1.27',
+      environment: JSON.stringify({ DB_PASSWORD: 'not-yours' }), restartPolicy: 'always',
+      createdBy: member.id, createdAt: now, updatedAt: now,
+    });
+    const form = new FormData();
+    form.set('templateId', templateId);
+
+    const result: any = await (actions as any).share({
+      request: new Request('http://localhost/templates', { method: 'POST', body: form }),
+      cookies: member.cookies, locals: member.locals,
+    });
+
+    expect(result.status).toBe(403);
+    const template = await db.select().from(applicationTemplates).where(eq(applicationTemplates.id, templateId)).get();
+    expect(template?.shared).toBe(false);
+    await db.delete(applicationTemplates).where(eq(applicationTemplates.id, templateId));
+  });
 });
 
 /**

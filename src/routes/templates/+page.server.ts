@@ -11,10 +11,14 @@ import {
   requirePageUser,
 } from '#lib/server/auth.ts';
 
-/** Whether this caller may share, unshare or delete a template. */
-async function canModifyTemplate(ctx: AuthContext, template: any): Promise<boolean> {
+/**
+ * Whether this caller may share, unshare or delete a template: an admin, or a
+ * current member of the team that owns it. Being its creator used to be enough
+ * too, which let someone removed from the team go on publishing that team's
+ * manifest and environment to every user.
+ */
+async function canModifyTemplate(ctx: AuthContext, template: { teamId: string | null }): Promise<boolean> {
   if (ctx.user.role === 'admin') return true;
-  if (template.createdBy === ctx.user.id) return true;
   return !!template.teamId && isTeamMember(ctx.user.id, template.teamId);
 }
 
@@ -36,7 +40,9 @@ export const load = async (event: { locals: App.Locals; url: URL }) => {
   const teamIds = memberships.map((m) => m.teamId);
   const urlTeam = event.url.searchParams.get('team');
 
-  // Visible templates: own team's templates + shared templates from other teams
+  // Visible templates: own team's templates + shared templates from other teams.
+  // Not the caller's own creations as such: one made for a team they have since
+  // left holds that team's environment, and leaving ends access to it.
   let visibleTemplates;
   if (currentUser.role === 'admin' && (!urlTeam || urlTeam === 'all')) {
     visibleTemplates = await db.select().from(applicationTemplates).all();
@@ -54,7 +60,6 @@ export const load = async (event: { locals: App.Locals; url: URL }) => {
           or(
             inArray(applicationTemplates.teamId, targetTeamIds),
             eq(applicationTemplates.shared, true),
-            eq(applicationTemplates.createdBy, userId)
           )
         )
         .all();
@@ -62,26 +67,30 @@ export const load = async (event: { locals: App.Locals; url: URL }) => {
       visibleTemplates = await db
         .select()
         .from(applicationTemplates)
-        .where(
-          or(
-            eq(applicationTemplates.shared, true),
-            eq(applicationTemplates.createdBy, userId)
-          )
-        )
+        .where(eq(applicationTemplates.shared, true))
         .all();
     }
   }
 
   const allTeams = await db.select().from(teams).all();
   const allWorkers = await db.select(safeWorkerColumns).from(workers).all();
-  const allApps = await db.select().from(applications).all();
+  // The page names a template's source application and offers the caller's
+  // applications to save as templates. It used to receive every application in
+  // the installation, whole: every team's environment and OIDC client secrets
+  // were in the page data of anyone signed in.
+  const appColumns = { id: applications.id, name: applications.name, teamId: applications.teamId };
+  const apps = currentUser.role === 'admin'
+    ? await db.select(appColumns).from(applications).all()
+    : teamIds.length
+      ? await db.select(appColumns).from(applications).where(inArray(applications.teamId, teamIds)).all()
+      : [];
 
   return {
     user: currentUser,
     templates: visibleTemplates,
     teams: allTeams,
     workers: allWorkers,
-    applications: allApps,
+    applications: apps,
     userTeamIds: teamIds,
   };
 };

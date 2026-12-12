@@ -13,7 +13,7 @@
    * replacement is a promise, so the submit is always cancelled and then
    * re-issued from the form itself once the answer comes back.
    */
-  function confirmDelete(templateName: string) {
+  function confirmSubmit(options: Parameters<typeof confirmAction>[0]) {
     return async (event: Event) => {
       const button = event.currentTarget as HTMLButtonElement;
       if (button.dataset.confirmed === 'true') {
@@ -21,17 +21,27 @@
         return;
       }
       event.preventDefault();
-      const ok = await confirmAction({
-        title: `Delete the template "${templateName}"?`,
-        body: 'Applications already created from it are unaffected.',
-        confirmLabel: 'Delete template',
-        danger: true,
-      });
+      const ok = await confirmAction(options);
       if (!ok) return;
       button.dataset.confirmed = 'true';
       button.click();
     };
   }
+
+  const confirmDelete = (templateName: string) => confirmSubmit({
+    title: `Delete the template "${templateName}"?`,
+    body: 'Applications already created from it are unaffected.',
+    confirmLabel: 'Delete template',
+    danger: true,
+  });
+
+  // Sharing publishes the template's manifest and environment variables, which
+  // often hold credentials, to every user, and any of them can deploy it.
+  const confirmShare = (templateName: string) => confirmSubmit({
+    title: `Share the template "${templateName}" with all teams?`,
+    body: 'Every user will be able to read its manifest and environment variables, including any credentials in them, and create applications from it.',
+    confirmLabel: 'Share template',
+  });
 
   let showSaveModal = $state(false);
   let saveAppId = $state('');
@@ -73,9 +83,9 @@
     showApplyModal = true;
   }
 
-  let myTemplates = $derived(data.templates.filter((t: any) => isMyTeam(t.teamId) || t.createdBy === data.user?.id));
+  let myTemplates = $derived(data.templates.filter((t: any) => isMyTeam(t.teamId)));
   let sharedTemplates = $derived(
-    data.templates.filter((t: any) => !isMyTeam(t.teamId) && t.shared && t.createdBy !== data.user?.id)
+    data.templates.filter((t: any) => !isMyTeam(t.teamId) && t.shared)
   );
 </script>
 
@@ -135,7 +145,7 @@
               {:else}
                 <form method="POST" action="?/share" use:enhance={() => { return async ({ update }) => { await update(); }; }}>
                   <input type="hidden" name="templateId" value={tpl.id} />
-                  <button type="submit" class="btn-action" title="Share with all teams">
+                  <button type="submit" class="btn-action" onclick={confirmShare(tpl.name)} title="Share with all teams">
                     <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M8 3L12 7M8 3L4 7M8 3V13" stroke-linecap="round" stroke-linejoin="round"/></svg>
                     Share
                   </button>
