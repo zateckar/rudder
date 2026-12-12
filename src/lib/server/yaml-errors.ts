@@ -114,6 +114,32 @@ export function describeYamlError(manifest: string, error: unknown, lineOffset =
 }
 
 /**
+ * Split a multi-document manifest on its document-start markers.
+ *
+ * A marker is a line that is `---` on its own, or `---` followed by whitespace
+ * and content (`--- |`, `--- !!map`). Matching the substring instead cut PEM
+ * blocks (`-----BEGIN CERTIFICATE-----`) and any value containing three dashes
+ * in half. The marker line is kept as the first line of the document it opens,
+ * with the `---` removed, so the fragments still line up with the original file:
+ * the fragments' line counts sum to the manifest's, and a line number inside a
+ * fragment plus the lines of the fragments before it is its line in the file.
+ */
+export function splitYamlDocuments(manifest: string): string[] {
+  const docs: string[] = [];
+  let current: string[] = [];
+  for (const line of manifest.split('\n')) {
+    if (/^---(\s|$)/.test(line)) {
+      docs.push(current.join('\n'));
+      current = [line.slice(3).trim()];
+    } else {
+      current.push(line);
+    }
+  }
+  docs.push(current.join('\n'));
+  return docs;
+}
+
+/**
  * Parse a manifest that may hold several documents separated by `---`.
  *
  * Throws a plain `Error` whose message locates the failure in the whole file.
@@ -124,15 +150,14 @@ export function parseYamlDocuments(manifest: string): unknown[] {
   const docs: unknown[] = [];
   let lineOffset = 0;
 
-  for (const fragment of manifest.split('---')) {
+  for (const fragment of splitYamlDocuments(manifest)) {
     try {
       const parsed = Bun.YAML.parse(fragment);
       if (parsed) docs.push(parsed);
     } catch (e) {
       throw new Error(describeYamlError(fragment, e, lineOffset));
     }
-    // The separator itself sits between fragments and consumes no newline.
-    lineOffset += fragment.split('\n').length - 1;
+    lineOffset += fragment.split('\n').length;
   }
 
   return docs;

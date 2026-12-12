@@ -244,6 +244,32 @@ spec:
 });
 
 describe('k8sPodTemplate', () => {
+  test('finds the Deployment in a multi-document manifest with a PEM ConfigMap', () => {
+    const manifest = [
+      'apiVersion: v1',
+      'kind: ConfigMap',
+      'data:',
+      '  ca.crt: |',
+      '    -----BEGIN CERTIFICATE-----',
+      '    MIIBszCCAVmgAwIBAgIUaaaa',
+      '    -----END CERTIFICATE-----',
+      '---',
+      'apiVersion: apps/v1',
+      'kind: Deployment',
+      'spec:',
+      '  template:',
+      '    spec:',
+      '      containers:',
+      '        - image: nginx:1.25',
+      '          ports:',
+      '            - containerPort: 8080',
+    ].join('\n');
+    expect(k8sPodTemplate(manifest)).toEqual({
+      image: 'nginx:1.25',
+      ports: [{ containerPort: 8080, protocol: 'TCP' }],
+    });
+  });
+
   test('reads image and declared ports from a Deployment', () => {
     // What kubectl gets back for a Deployment it applied. These are the ports
     // *inside* the container, so they must come from the manifest and never

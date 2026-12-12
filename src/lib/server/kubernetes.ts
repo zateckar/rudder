@@ -13,7 +13,7 @@ import {
 import { DEFAULT_TMPFS_OPTS, type MountIntent } from './mounts';
 import { ALIAS_LABEL, assertDistinctAliases, networkAliases } from './networks';
 import type { PortAllocator } from './ports';
-import { parseYamlDocuments } from './yaml-errors';
+import { parseYamlDocuments, splitYamlDocuments } from './yaml-errors';
 
 export interface K8sMetadata {
   name?: string;
@@ -404,7 +404,7 @@ export function k8sPodTemplate(
   try {
     docs = manifest.trim().startsWith('{')
       ? [JSON.parse(manifest)]
-      : manifest.split('---').map((doc) => Bun.YAML.parse(doc) as any).filter(Boolean);
+      : splitYamlDocuments(manifest).map((doc) => Bun.YAML.parse(doc) as any).filter(Boolean);
   } catch {
     return null;
   }
