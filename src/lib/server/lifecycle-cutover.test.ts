@@ -118,7 +118,7 @@ describe('atomic lifecycle role transitions', () => {
 
   test('a busy-worker rollback keeps the application configuration and history', async () => {
     const app = db.select().from(applications).where(eq(applications.id, appId)).get()!;
-    db.update(deployments).set({ manifest: 'services:\n  web:\n    image: nginx:1.25' })
+    db.update(deployments).set({ manifest: 'services:\n  web:\n    image: nginx:1.25', status: 'succeeded' })
       .where(eq(deployments.id, deployId)).run();
     await withLock(workerDeployLock(workerId), { operation: 'existing deploy' }, async () => {
       expect(await rollbackToDeployment(app, deployId, null)).toMatchObject({ success: false, statusCode: 409 });
@@ -131,7 +131,7 @@ describe('atomic lifecycle role transitions', () => {
     test(`rollback ${starts ? 'commits' : 'preserves'} configuration after a ${starts ? 'successful' : 'failed'} redeploy`, async () => {
       const app = db.select().from(applications).where(eq(applications.id, appId)).get()!;
       const historical = { manifest: 'services:\n  web:\n    image: nginx:1.25', environment: 'VERSION=old', volumes: null };
-      db.update(deployments).set(historical).where(eq(deployments.id, deployId)).run();
+      db.update(deployments).set({ ...historical, status: 'succeeded' }).where(eq(deployments.id, deployId)).run();
       db.delete(containers).where(eq(containers.applicationId, appId)).run();
       refuseStart = !starts;
       const result = await rollbackToDeployment(app, deployId, null);
@@ -279,6 +279,18 @@ describe('legacy redeploy removal', () => {
     expect(row(oldId)).toBeDefined();
     expect(started).toEqual([]);
   });
+});
+
+describe('rollback targets', () => {
+  for (const status of ['pending', 'failed'] as const) {
+    test(`a ${status} deployment is refused as a rollback target before anything is touched`, async () => {
+      const app = db.select().from(applications).where(eq(applications.id, appId)).get()!;
+      db.update(deployments).set({ status }).where(eq(deployments.id, deployId)).run();
+      expect(await rollbackToDeployment(app, deployId, null)).toMatchObject({ success: false, statusCode: 409 });
+      expect(removed).toEqual([]);
+      expect(started).toEqual([]);
+    });
+  }
 });
 
 describe('scale persistence', () => {

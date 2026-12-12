@@ -9,7 +9,7 @@ import { canAccessApplication } from '#lib/server/auth.ts';
 import { LockError } from '#lib/server/locks.ts';
 import { applicationTask } from '#lib/server/application-operations.ts';
 import { operationResponse } from '#lib/server/operation-http.ts';
-import { rollbackToDeployment } from '#lib/server/rollback.ts';
+import { isRollbackTarget, rollbackToDeployment } from '#lib/server/rollback.ts';
 
 export async function POST({ request, cookies }: { request: Request; cookies: any }) {
   const body = await request.json();
@@ -53,6 +53,9 @@ export async function POST({ request, cookies }: { request: Request; cookies: an
           .get();
         if (!source || source.applicationId !== applicationId) {
           return json({ error: 'Source deployment not found for this application' }, { status: 400 });
+        }
+        if (!isRollbackTarget(source.status)) {
+          return json({ error: 'Only a deployment that was live can be rolled back to' }, { status: 409 });
         }
       }
 

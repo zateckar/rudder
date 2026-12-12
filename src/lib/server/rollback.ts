@@ -28,6 +28,16 @@ export interface RollbackResult {
   deploymentId?: string;
 }
 
+/**
+ * Whether a deployment's configuration ever served traffic, so restoring it means
+ * something. A pending, running or failed row describes a generation that was
+ * never switched to — rolling back to it would redeploy a configuration nobody
+ * ran, and a failed one may have no image digest at all.
+ */
+export function isRollbackTarget(status: string): boolean {
+  return status === 'succeeded' || status === 'rolled_back';
+}
+
 export async function rollbackToDeployment(
   application: typeof applications.$inferSelect,
   sourceDeploymentId: string,
@@ -38,6 +48,9 @@ export async function rollbackToDeployment(
   if (!source) return { success: false, statusCode: 404, message: 'Deployment not found' };
   if (source.applicationId !== application.id) {
     return { success: false, statusCode: 400, message: 'Deployment does not belong to this application' };
+  }
+  if (!isRollbackTarget(source.status)) {
+    return { success: false, statusCode: 409, message: 'Only a deployment that was live can be rolled back to' };
   }
 
   // A retained generation is the fast path. Both paths take the worker lock
