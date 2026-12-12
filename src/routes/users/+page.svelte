@@ -162,13 +162,18 @@
   let passwordUser = $state<any>(null);
   let newPassword = $state('');
   let confirmPassword = $state('');
+  let currentPassword = $state('');
   let passwordError = $state('');
   let resetting = $state(false);
+  // Changing your own existing password requires the current one (the API
+  // refuses otherwise), so a stolen session cannot take the account over.
+  let needsCurrentPassword = $derived(passwordUser?.id === data.user.id && passwordUser?.isLocal);
 
   function openPasswordReset(user: any) {
     passwordUser = user;
     newPassword = '';
     confirmPassword = '';
+    currentPassword = '';
     passwordError = '';
     showPasswordModal = true;
   }
@@ -185,7 +190,7 @@
       const res = await fetch(`/api/users/${passwordUser.id}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ password: newPassword }),
+        body: JSON.stringify(needsCurrentPassword ? { password: newPassword, currentPassword } : { password: newPassword }),
       });
       if (res.ok) {
         showPasswordModal = false;
@@ -413,7 +418,7 @@
 <Modal
   bind:open={showPasswordModal}
   title="Set a password for {passwordUser?.username ?? ''}"
-  onclose={() => { passwordUser = null; newPassword = ''; confirmPassword = ''; }}
+  onclose={() => { passwordUser = null; newPassword = ''; confirmPassword = ''; currentPassword = ''; }}
 >
   {#if passwordError}
     <div class="modal-error">{passwordError}</div>
@@ -433,6 +438,17 @@
     {/if}
   </p>
 
+  {#if needsCurrentPassword}
+    <div class="form-group">
+      <label for="currentPassword">Current password</label>
+      <input
+        type="password"
+        id="currentPassword"
+        bind:value={currentPassword}
+        autocomplete="current-password"
+      />
+    </div>
+  {/if}
   <div class="form-group">
     <label for="newPassword">New password</label>
     <input
@@ -459,7 +475,7 @@
     </button>
     <button
       class="btn-primary"
-      disabled={resetting || !newPassword || !confirmPassword}
+      disabled={resetting || !newPassword || !confirmPassword || (needsCurrentPassword && !currentPassword)}
       onclick={resetPassword}
       title="Set this password and revoke their sessions"
     >

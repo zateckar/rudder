@@ -1128,6 +1128,28 @@ describe('user administration', () => {
     expect((await db.select().from(users).where(eq(users.id, target.id)).get())?.passwordHash).toBe(before!);
   });
 
+  test('changing your own password needs the current one', async () => {
+    // A stolen session could otherwise set a new password, and the change
+    // revokes every session, so the owner would be locked out for good.
+    const self = await makeUser('own-password-change', 'member');
+    const before = (await db.select().from(users).where(eq(users.id, self.id)).get())?.passwordHash;
+
+    expect((await patch(self.id, self, { password: 'a-whole-new-passphrase' })).status).toBe(403);
+    expect((await patch(self.id, self, { password: 'a-whole-new-passphrase', currentPassword: 'wrong-guess' })).status).toBe(403);
+    expect((await db.select().from(users).where(eq(users.id, self.id)).get())?.passwordHash).toBe(before!);
+
+    expect((await patch(self.id, self, { password: 'a-whole-new-passphrase', currentPassword: 'correct-horse-battery' })).status).toBe(200);
+    expect((await db.select().from(users).where(eq(users.id, self.id)).get())?.passwordHash).not.toBe(before!);
+  });
+
+  test('a member cannot add a password to their own identity-provider account', async () => {
+    const self = await makeUser('oidc-only-self', 'member');
+    await db.update(users).set({ passwordHash: null }).where(eq(users.id, self.id));
+
+    expect((await patch(self.id, self, { password: 'a-whole-new-passphrase' })).status).toBe(403);
+    expect((await db.select().from(users).where(eq(users.id, self.id)).get())?.passwordHash).toBeNull();
+  });
+
   test('a member cannot set someone else’s password', async () => {
     const target = await makeUser('not-your-password', 'member');
     const before = (await db.select().from(users).where(eq(users.id, target.id)).get())?.passwordHash;

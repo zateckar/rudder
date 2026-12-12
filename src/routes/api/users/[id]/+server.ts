@@ -3,7 +3,7 @@ import type { RequestHandler } from './$types';
 import { db } from '#lib/db/index.ts';
 import { users, sessions, teamMembers, userOidc } from '#lib/db/schema.ts';
 import { eq } from 'drizzle-orm';
-import { hashPassword, validatePassword } from '#lib/auth/index.ts';
+import { hashPassword, validatePassword, verifyPassword } from '#lib/auth/index.ts';
 import { parseJsonBody, schemas } from '#lib/server/validation.ts';
 import { requireAdminUser, requireUser, route } from '#lib/server/auth.ts';
 import { z } from 'zod';
@@ -28,6 +28,7 @@ const patchUserSchema = schemas.userUpdate.extend({
     .regex(/^[a-zA-Z0-9_-]+$/, 'Username can only contain letters, numbers, underscores, and hyphens')
     .optional(),
   password: z.string().optional(),
+  currentPassword: z.string().optional(),
 });
 
 /**
@@ -154,6 +155,21 @@ export const PATCH: RequestHandler = route(async (event) => {
     const passwordError = validatePassword(body.password);
     if (passwordError) {
       return json({ error: passwordError }, { status: 400 });
+    }
+    // Changing your own password proves you know the current one. Without that,
+    // a stolen session was enough to take the account over for good: the
+    // change below revokes every session, the owner's included, and leaves the
+    // attacker holding the only password. An account without one signs in
+    // through the identity provider; a member adding a local password to it
+    // would be the same takeover by another door, so that is for an admin.
+    if (isSelf) {
+      if (targetUser.passwordHash) {
+        if (!body.currentPassword || !(await verifyPassword(body.currentPassword, targetUser.passwordHash))) {
+          return json({ error: 'Current password is incorrect' }, { status: 403 });
+        }
+      } else if (!isAdmin) {
+        return json({ error: 'This account signs in through the identity provider. Ask an administrator to set a password.' }, { status: 403 });
+      }
     }
     updates.passwordHash = await hashPassword(body.password);
     passwordChanged = true;
