@@ -107,23 +107,82 @@ export function exemptionRefusal(value: string): string | null {
 
   const [addr, bits] = entry.split('/');
   const prefix = Number(bits);
-  const isV6 = addr.includes(':');
-  const floor = isV6 ? MIN_PREFIX_V6 : MIN_PREFIX_V4;
+  if (!addr.includes(':')) return prefixRefusal(entry, prefix, MIN_PREFIX_V4, false);
 
-  if (prefix < floor) {
-    // Named as what it does rather than as a limit that was hit. "Prefix too
-    // short" tells an operator they typed a number this code dislikes; the size
-    // of the hole tells them why they should not want to.
-    const scope = prefix === 0 ? 'every address on the internet' : 'a very large part of the internet';
+  // IPv6 is compared as 128 bits, because an IPv4-mapped range (::ffff:a.b.c.d)
+  // is the same set of addresses as the IPv4 range it spells. Checked against the
+  // IPv6 floor alone, `::ffff:0:0/96` would pass as a /96 and exempt all of IPv4.
+  const bitsValue = ipv6Bits(addr);
+  if (bitsValue === null) return `"${entry}" is not an address or range.`;
+
+  // Wide IPv6 first, so `::/0` keeps the internet-wide wording.
+  if (prefix < MIN_PREFIX_V6) return prefixRefusal(entry, prefix, MIN_PREFIX_V6, true);
+
+  if (prefix <= 96 && sameLeadingBits(bitsValue, IPV4_MAPPED, prefix)) {
     return (
-      `Range ${entry} cannot be exempted: it covers ${scope}, so it would switch CrowdSec off ` +
-      `for every application on this worker rather than exempt a caller. Exempt the addresses ` +
-      `your own systems actually use — /${floor} or narrower for ` +
-      `${isV6 ? 'IPv6' : 'IPv4'}.`
+      `Range ${entry} cannot be exempted: it covers every IPv4 address (they all sit in ` +
+      `::ffff:0:0/96), so it would switch CrowdSec off for every application on this worker ` +
+      `rather than exempt a caller. Exempt the IPv4 addresses your own systems use — ` +
+      `/${MIN_PREFIX_V4} or narrower.`
     );
   }
 
+  // Inside the mapped block, so it is an IPv4 range with the prefix less 96.
+  if (sameLeadingBits(bitsValue, IPV4_MAPPED, 96)) {
+    return prefixRefusal(entry, prefix - 96, MIN_PREFIX_V4, false);
+  }
+
   return null;
+}
+
+/** The IPv4-mapped block, ::ffff:0:0/96. */
+const IPV4_MAPPED = 0xffffn << 32n;
+
+/** Whether the first `n` bits of two 128-bit addresses agree. */
+function sameLeadingBits(a: bigint, b: bigint, n: number): boolean {
+  return n <= 0 || a >> BigInt(128 - n) === b >> BigInt(128 - n);
+}
+
+/**
+ * An IPv6 address as 128 bits, or null when it does not parse. WHATWG URL does
+ * the canonicalising — compression, case, and the dotted-quad tail of forms
+ * such as `::ffff:203.0.113.0` — so only the hex groups need reading here.
+ */
+function ipv6Bits(addr: string): bigint | null {
+  let host: string;
+  try {
+    host = new URL(`http://[${addr}]/`).hostname.slice(1, -1);
+  } catch {
+    return null;
+  }
+
+  let groups: string[];
+  if (host.includes('::')) {
+    const [head, tail] = host.split('::');
+    const left = head ? head.split(':') : [];
+    const right = tail ? tail.split(':') : [];
+    groups = [...left, ...Array(8 - left.length - right.length).fill('0'), ...right];
+  } else {
+    groups = host.split(':');
+  }
+  if (groups.length !== 8) return null;
+
+  return groups.reduce((value, group) => (value << 16n) | BigInt(parseInt(group, 16)), 0n);
+}
+
+/** Refusal for a range narrower than its family's floor, or null at or above it. */
+function prefixRefusal(entry: string, prefix: number, floor: number, isV6: boolean): string | null {
+  if (prefix >= floor) return null;
+  // Named as what it does rather than as a limit that was hit. "Prefix too
+  // short" tells an operator they typed a number this code dislikes; the size
+  // of the hole tells them why they should not want to.
+  const scope = prefix === 0 ? 'every address on the internet' : 'a very large part of the internet';
+  return (
+    `Range ${entry} cannot be exempted: it covers ${scope}, so it would switch CrowdSec off ` +
+    `for every application on this worker rather than exempt a caller. Exempt the addresses ` +
+    `your own systems actually use — /${floor} or narrower for ` +
+    `${isV6 ? 'IPv6' : 'IPv4'}.`
+  );
 }
 
 /** The comment, trimmed to something a table can hold. */

@@ -130,6 +130,24 @@ describe('exemptionRefusal', () => {
     expect(exemptionRefusal('0.0.0.0/0')).toContain('every address on the internet');
     expect(exemptionRefusal('10.0.0.0/8')).toContain('cannot be exempted');
     expect(exemptionRefusal('::/0')).toContain('cannot be exempted');
+  });
+
+  test('refuses an IPv4-mapped range that would cover all of IPv4', () => {
+    // ::ffff:0:0/96 is every IPv4 address; it must not pass as a /96 IPv6 range.
+    expect(exemptionRefusal('::ffff:0:0/96')).toContain('every IPv4 address');
+    expect(exemptionRefusal('0:0:0:0:0:ffff:0:0/96')).toContain('every IPv4 address');
+    // A /32 IPv6 range that contains the whole mapped block is the same hole.
+    expect(exemptionRefusal('::/32')).toContain('every IPv4 address');
+    expect(exemptionRefusal('::ffff:0:0/80')).toContain('every IPv4 address');
+  });
+
+  test('judges an IPv4-mapped range by its embedded IPv4 prefix', () => {
+    // ::ffff:cb00:7100/120 is 203.0.113.0/24 and is allowed; /104 is a /8.
+    expect(exemptionRefusal('::ffff:cb00:7100/120')).toBeNull();
+    expect(exemptionRefusal('::ffff:0a00:0/104')).toContain('/16 or narrower for IPv4');
+    expect(exemptionRefusal('::ffff:0:0/100')).toContain('IPv4');
+    // Ordinary IPv6 next to the mapped block is unaffected.
+    expect(exemptionRefusal('2001:db8::/48')).toBeNull();
     expect(exemptionRefusal('2001:db8::/16')).toContain('cannot be exempted');
   });
 
