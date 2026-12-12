@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"net"
 	"regexp"
 	"syscall"
@@ -14,6 +15,9 @@ import (
 )
 
 var admissionIdentifier = regexp.MustCompile(`^[a-zA-Z0-9._:-]{1,128}$`)
+
+// maxAdmissionConnections bounds the goroutines serving the admission socket.
+const maxAdmissionConnections = 4096
 
 // AdmissionCoordinator owns the per-generation gate and admission counting.
 // It returns a release function only after atomically granting a warm lease.
@@ -32,7 +36,11 @@ func ServeAdmission(ctx context.Context, listener *net.UnixListener, proxyUID ui
 	stop := context.AfterFunc(ctx, func() { _ = listener.Close() })
 	defer stop()
 	defer listener.Close()
-	active := make(chan struct{}, 4096)
+	active := make(chan struct{}, maxAdmissionConnections)
+	// Refusals were silent, so a proxy that saturated the socket looked like an
+	// application that would not wake. Counted, and reported at most once a
+	// minute so a flood cannot also flood the journal.
+	refused, lastReport := 0, time.Time{}
 	for {
 		conn, err := listener.AcceptUnix()
 		if err != nil {
@@ -49,6 +57,12 @@ func ServeAdmission(ctx context.Context, listener *net.UnixListener, proxyUID ui
 			}()
 		default:
 			_ = conn.Close()
+			refused++
+			if now := time.Now(); now.Sub(lastReport) >= time.Minute {
+				log.Printf("runtime admission: refused %d connection(s) at the limit of %d concurrent admissions",
+					refused, maxAdmissionConnections)
+				refused, lastReport = 0, now
+			}
 		}
 	}
 }

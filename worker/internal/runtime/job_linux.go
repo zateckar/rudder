@@ -35,6 +35,15 @@ func (j *Journal) Dispatch(ctx context.Context, binary string, staged Receipt) e
 	}
 	ctx, cancel := context.WithTimeout(ctx, dispatchTimeout)
 	defer cancel()
+	// The unit is deliberately not sandboxed. A wake runs `podman start`, and the
+	// conmon and runc it forks carry this unit's mount namespace, seccomp filter,
+	// NoNewPrivileges flag and capability bounding set into the containers they
+	// start. ProtectSystem, ProtectHome or PrivateTmp would hide or freeze bind
+	// mount sources, RestrictNamespaces would stop runc, MemoryDenyWriteExecute
+	// would crash JIT runtimes, and a capability bound would strip capabilities
+	// the application was deployed with. A container woken here must be the same
+	// as one started by the boot unit. The job's input is constrained instead:
+	// it acts only on a receipt it claims from this private journal.
 	cmd := exec.CommandContext(ctx, "/usr/bin/systemd-run", "--no-block", "--collect",
 		"--unit="+staged.Unit(), "--property=Type=exec", "--property=KillMode=control-group",
 		"--property=RuntimeMaxSec=330", "--property=TimeoutStopSec=10", binary, "run-job", j.dir,
