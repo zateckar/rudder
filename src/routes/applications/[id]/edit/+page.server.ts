@@ -1,6 +1,6 @@
 import { redirect, fail } from '@sveltejs/kit';
 import { db, safeWorkerColumns, safeUserColumns } from '#lib/db/index.ts';
-import { applications, users, workers, teams, teamMembers, volumes } from '#lib/db/schema.ts';
+import { applications, users, workers, teams, teamMembers, volumes, volumes as volumesTable } from '#lib/db/schema.ts';
 import { eq, inArray, or, isNull } from 'drizzle-orm';
 import {
   canAccessApplication,
@@ -357,6 +357,21 @@ export const actions = {
       const target = await db.select().from(teams).where(eq(teams.id, teamId)).get();
       if (!target) return fail(400, { error: 'Target team not found' });
       nextTeamId = teamId;
+    }
+
+    // A registry volume added here has to be one of this team's. Its id was
+    // taken as posted, so naming another team's volume made deploys mount under
+    // its name and path, and deleting the mount with `registry=1` deleted that
+    // team's registry row. Ids the application already referenced stand, so an
+    // application an admin moved between teams can still be edited.
+    const alreadyReferenced = referencedVolumeIds(app.volumes);
+    const addedVolumeIds = [...referencedVolumeIds(volumes)].filter((id) => !alreadyReferenced.has(id));
+    if (addedVolumeIds.length) {
+      const rows = await db.select({ id: volumesTable.id, teamId: volumesTable.teamId })
+        .from(volumesTable).where(inArray(volumesTable.id, addedVolumeIds)).all();
+      if (rows.length !== addedVolumeIds.length || rows.some((row) => row.teamId !== nextTeamId)) {
+        return fail(400, { error: 'A selected volume does not belong to this application\'s team.' });
+      }
     }
 
     let networkPolicyConflict = false;

@@ -2,7 +2,7 @@ import { json } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
 import { db } from '#lib/db/index.ts';
 import { volumes } from '#lib/db/schema.ts';
-import { eq } from 'drizzle-orm';
+import { and, eq, isNull } from 'drizzle-orm';
 import { AuthorizationError, requireApplication, route } from '#lib/server/auth.ts';
 import { requireAppVolume, runningContainerNames } from '#lib/server/app-volumes.ts';
 import { withPodman } from '#lib/server/podman-client.ts';
@@ -45,8 +45,11 @@ export const DELETE: RequestHandler = route(async (event) => {
       const { application: current } = await requireApplication(event, application.id);
       if (current.workerId !== worker.id) throw new AuthorizationError('Worker assignment changed. Retry the deletion.', 409);
       const removed = await withPodman(worker, (client) => client.removeVolume(volume.name, force));
+      // Only this team's own row. The id comes from the application's mounts,
+      // which could name another team's registry volume, and this deleted it.
       if (alsoRegistry && volume.registryId) {
-        await db.delete(volumes).where(eq(volumes.id, volume.registryId));
+        await db.delete(volumes).where(and(eq(volumes.id, volume.registryId),
+          current.teamId ? eq(volumes.teamId, current.teamId) : isNull(volumes.teamId)));
       }
       return removed;
     });

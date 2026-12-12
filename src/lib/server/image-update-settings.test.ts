@@ -3,7 +3,7 @@ import { Database } from 'bun:sqlite';
 import { readFileSync } from 'node:fs';
 import { eq } from 'drizzle-orm';
 import { db } from '#lib/db/index.ts';
-import { applications, sessions, teams, users, workers } from '#lib/db/schema.ts';
+import { applications, sessions, teams, users, volumes, workers } from '#lib/db/schema.ts';
 import { createSession } from '#lib/auth/index.ts';
 import {
   DEFAULT_IMAGE_UPDATE_INTERVAL_MINUTES,
@@ -194,6 +194,25 @@ describe('image update settings through application forms and configuration file
       expect(created.autoUpdateIntervalMinutes).toBe(15);
       expect(created.autoUpdateLastCheckedAt).toBeNull();
       if (type === 'single') editedAppId = created.id;
+    }
+  });
+
+  test('the edit form refuses a registry volume that belongs to another team', async () => {
+    // The posted id was kept as is, so naming another team's volume made deploys
+    // mount under its name and path, and a registry delete removed its row.
+    const otherTeam = 'image-update-settings-other-team';
+    const volumeId = 'image-update-settings-foreign-volume';
+    const now = new Date();
+    db.insert(teams).values({ id: otherTeam, name: otherTeam, slug: otherTeam, createdAt: now, updatedAt: now }).run();
+    db.insert(volumes).values({ id: volumeId, name: 'theirs', containerPath: '/data', teamId: otherTeam,
+      createdAt: now, updatedAt: now }).run();
+    try {
+      const result: any = await edit({ volumeMounts: JSON.stringify([{ volumeId, containerPath: '/data' }]) });
+      expect(result?.status).toBe(400);
+      expect(app().volumes ?? '').not.toContain(volumeId);
+    } finally {
+      db.delete(volumes).where(eq(volumes.id, volumeId)).run();
+      db.delete(teams).where(eq(teams.id, otherTeam)).run();
     }
   });
 
