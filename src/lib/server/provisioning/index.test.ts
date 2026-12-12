@@ -957,6 +957,14 @@ describe('generateProvisioningScript', () => {
     });
   });
 
+  test('the host metrics listener binds to loopback only', () => {
+    // `nc -l -p 9100` with no address listens on every interface. The metrics
+    // are for the control plane's local scrape, not for the network.
+    const metricsHttp = blobFor('/usr/local/bin/rudder-metrics-http.sh');
+    expect(metricsHttp).toContain('nc -l -q 1 127.0.0.1 9100');
+    expect(metricsHttp).not.toMatch(/nc -l -p 9100/);
+  });
+
   describe('Podman API route', () => {
     test('requires a verified client certificate when there is a base domain', () => {
       const routing = blobFor('/etc/traefik/dynamic/podman-api.yml');
