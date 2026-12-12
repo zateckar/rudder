@@ -220,3 +220,29 @@ describe('routerDisplayName', () => {
     expect(routerDisplayName('shop-api')).toBe('shop-api');
   });
 });
+
+describe('reserved infrastructure hostnames', () => {
+  const workerId = 'reserved-hostname-test-worker';
+
+  test('refuses a worker\'s own routers and the control plane host, and still allows the rest', async () => {
+    const [{ db }, { workers }, { eq }, { assertDomainAvailable, assertDomainsAvailable }] = await Promise.all([
+      import('#lib/db/index.ts'), import('#lib/db/schema.ts'), import('drizzle-orm'), import('./domains'),
+    ]);
+    const publicUrl = process.env.PUBLIC_URL;
+    process.env.PUBLIC_URL = 'https://rudder.reserved.test';
+    db.insert(workers).values({ id: workerId, name: workerId, hostname: 'localhost', sshUser: 'root',
+      podmanApiUrl: 'https://custom-api.reserved.test', baseDomain: 'apps.reserved.test', createdAt: new Date() }).run();
+    try {
+      for (const host of ['auth.apps.reserved.test', 'METRICS.apps.reserved.test', 'podman-api.apps.reserved.test',
+        'traefik.apps.reserved.test', 'custom-api.reserved.test', 'rudder.reserved.test']) {
+        expect(await assertDomainAvailable(host)).toContain('used by Rudder itself');
+      }
+      // The deploy-time check sees an application named `metrics` the same way.
+      expect(await assertDomainsAvailable(['metrics.apps.reserved.test'], 'some-app')).toContain('used by Rudder itself');
+      expect(await assertDomainAvailable('shop.apps.reserved.test')).toBeNull();
+    } finally {
+      db.delete(workers).where(eq(workers.id, workerId)).run();
+      if (publicUrl === undefined) delete process.env.PUBLIC_URL; else process.env.PUBLIC_URL = publicUrl;
+    }
+  });
+});

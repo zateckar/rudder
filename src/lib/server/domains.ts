@@ -271,12 +271,54 @@ async function loadDomainReservations(): Promise<Map<string, Set<string>>> {
   return result;
 }
 
+/**
+ * Labels under each worker's base domain that its own Traefik routes, and the
+ * one more that provisioning advertises for the dashboard.
+ */
+const INFRASTRUCTURE_LABELS = ['auth', 'metrics', 'podman-api', 'traefik'] as const;
+
+/**
+ * Hostnames no application may take: every worker's infrastructure routers and
+ * the control plane's own host.
+ *
+ * Only other applications were checked, so a team member could name an
+ * application `metrics` or `auth`, or set `podman-api.<base>` as its domain.
+ * Its router then shared a host with a router of the worker's own: the OIDC
+ * callback every application's login returns through, or the metrics and
+ * Podman API routers that demand a client certificate. Traefik cannot apply
+ * two TLS option sets to one host and falls back to the default, so the
+ * client-certificate requirement in front of the worker's Podman API, a
+ * root-equivalent interface, was at stake.
+ */
+async function reservedHostnames(): Promise<Set<string>> {
+  const [{ db }, { workers }] = await Promise.all([import('#lib/db/index.ts'), import('#lib/db/schema.ts')]);
+  const reserved = new Set<string>();
+  const bases = new Set<string>();
+  for (const worker of db.select({ baseDomain: workers.baseDomain, podmanApiUrl: workers.podmanApiUrl }).from(workers).all()) {
+    if (worker.baseDomain) bases.add(worker.baseDomain.toLowerCase());
+    try { reserved.add(new URL(worker.podmanApiUrl).hostname.toLowerCase()); } catch { /* not a URL */ }
+  }
+  if (process.env.TRAEFIK_BASE_DOMAIN) bases.add(process.env.TRAEFIK_BASE_DOMAIN.toLowerCase());
+  for (const base of bases) for (const label of INFRASTRUCTURE_LABELS) reserved.add(`${label}.${base}`);
+  for (const url of [process.env.PUBLIC_URL, process.env.ORIGIN]) {
+    try { if (url) reserved.add(new URL(url).hostname.toLowerCase()); } catch { /* not a URL */ }
+  }
+  return reserved;
+}
+
+function reservedHostnameMessage(domain: string): string {
+  return `The domain "${domain}" is used by Rudder itself (a worker's login, metrics or API endpoint, or the control plane). ` +
+    `Choose a different application name, or set an explicit domain.`;
+}
+
 /** Check all routes together, including routes not yet deployed. */
 export async function assertDomainsAvailable(domains: Iterable<string>, applicationId: string): Promise<string | null> {
   const reservations = await loadDomainReservations();
+  const reserved = await reservedHostnames();
   for (const domain of domains) {
     const malformed = domainFormatError(domain);
     if (malformed) return malformed;
+    if (reserved.has(domain.toLowerCase())) return reservedHostnameMessage(domain);
     for (const [owner, ownedDomains] of reservations) {
       if (owner !== applicationId && ownedDomains.has(domain.toLowerCase())) return domainConflictMessage(domain);
     }
@@ -383,6 +425,7 @@ export async function assertDomainAvailable(
 
   const malformed = domainFormatError(domain);
   if (malformed) return malformed;
+  if ((await reservedHostnames()).has(domain.toLowerCase())) return reservedHostnameMessage(domain);
 
   const owner = await findAppIdByDomain(domain, excludeApplicationId);
   if (!owner) return null;
