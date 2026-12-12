@@ -1,0 +1,10 @@
+# The Dockerfile pins its base images by digest. Without this, those pins would
+# only ever change by hand, and the image would keep shipping the Alpine and Bun
+# of the day it was pinned. Dependabot opens a pull request for a new digest or
+# version; CI tests it on that Bun before it can be merged.
+version: 2
+updates:
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
