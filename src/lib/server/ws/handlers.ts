@@ -205,6 +205,15 @@ async function handleContainerTerminal(ws: WebSocket, worker: any, containerRowI
       stdin: true,
     });
 
+    // The close handler below is attached after this await. A socket that closed
+    // while the exec was being created would never see it, and the shell would
+    // stay open with nobody attached.
+    if (ws.readyState !== ws.OPEN) {
+      exec.close();
+      client.destroy();
+      return;
+    }
+
     if (!exec.stdinAvailable) {
       // Better to say so than to render a prompt that ignores every keystroke.
       ws.send(
@@ -295,6 +304,14 @@ registerWsRoute('k8s-exec', {
     } catch (e: any) {
       client.destroy();
       return fail(`exec failed: ${e.message}`, 1011);
+    }
+
+    // Same race as the terminal route: the close handler is attached below, so
+    // a socket that closed during the await must release the exec here.
+    if (ws.readyState !== ws.OPEN) {
+      exec.close();
+      client.destroy();
+      return;
     }
 
     if (url.searchParams.get('stdin') === 'true' && !exec.stdinAvailable) {
