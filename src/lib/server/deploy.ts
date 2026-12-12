@@ -1161,11 +1161,16 @@ async function deployApplication(
   });
   if (!quota.allowed) return { success: false, message: quota.message ?? 'Team quota exceeded', statusCode: 403 };
   if (options.automaticImageUpdate) plan.notes.push('Automatically deployed after detecting a new image digest.');
+  // Destroyed in the `finally`: an abandoned client keeps its agent's sockets open
+  // for the life of the process, the same leak the deploy client below avoids.
+  const volumeClient = getRestPodmanClient(worker);
   try {
-    await assertDeploymentVolumeAccess(app, worker, plan, getRestPodmanClient(worker), originalConfiguration);
+    await assertDeploymentVolumeAccess(app, worker, plan, volumeClient, originalConfiguration);
   } catch (error) {
     if (error instanceof AuthorizationError) return { success: false, message: error.message, statusCode: error.statusCode };
     throw error;
+  } finally {
+    volumeClient.destroy();
   }
   // Keyed by name, not by key: the replicas of a single-container application
   if (options.replicas !== undefined) {
