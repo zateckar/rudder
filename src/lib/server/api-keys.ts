@@ -8,7 +8,24 @@
  */
 import { db } from '#lib/db/index.ts';
 import { apiKeys } from '#lib/db/schema.ts';
-import { eq } from 'drizzle-orm';
+import { and, eq, isNull } from 'drizzle-orm';
+
+/**
+ * Revoke the keys a user minted for a team they no longer belong to, or, with
+ * `teamId` null, the global keys of a user who is no longer an admin.
+ *
+ * A key recorded only its team, so it outlived the access of whoever created
+ * it: removed from the team, withdrawn by OIDC group sync or demoted, they
+ * could go on deploying, deleting and exec'ing into the team's containers
+ * through the Kubernetes-compatible API. Deleting the user removes their keys
+ * through the foreign key.
+ */
+export function revokeKeysOf(userId: string, teamId: string | null): number {
+  return db.delete(apiKeys).where(and(
+    eq(apiKeys.createdBy, userId),
+    teamId ? eq(apiKeys.teamId, teamId) : isNull(apiKeys.teamId),
+  )).run().changes;
+}
 
 /**
  * How stale `lastUsedAt` is allowed to get.

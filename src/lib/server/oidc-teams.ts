@@ -10,6 +10,7 @@
 import { db } from '#lib/db/index.ts';
 import { teams, teamMembers } from '#lib/db/schema.ts';
 import { eq, and } from 'drizzle-orm';
+import { revokeKeysOf } from './api-keys';
 
 /** How the group claim is to be read. One mode or the other; suffix wins. */
 export interface TeamClaimConfig {
@@ -332,6 +333,7 @@ export async function syncUserTeams(userId: string, teamNames: string[]): Promis
     await db
       .delete(teamMembers)
       .where(and(eq(teamMembers.userId, userId), eq(teamMembers.teamId, membership.teamId)));
+    revokeKeysOf(userId, membership.teamId);
     console.log(`[oidc/generic] Removed membership of team ${membership.teamId} — not in claim`);
   }
 }

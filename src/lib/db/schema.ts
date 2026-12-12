@@ -453,6 +453,12 @@ export const apiKeys = sqliteTable('api_keys', {
   expiresAt: integer('expires_at', { mode: 'timestamp' }),
   lastUsedAt: integer('last_used_at', { mode: 'timestamp' }),
   createdAt: integer('created_at', { mode: 'timestamp' }).notNull(),
+  /**
+   * Who minted it, so it ends with their access: deleted with the user, and
+   * revoked when they leave the key's team (`revokeKeysOf`). Null for keys
+   * minted before this was recorded, which nothing can attribute.
+   */
+  createdBy: text('created_by').references(() => users.id, { onDelete: 'cascade' }),
 });
 
 /** Secrets store — global (admin) or team-scoped environment variables for containers */

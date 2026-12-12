@@ -4,6 +4,7 @@ import { db } from '#lib/db/index.ts';
 import { teams, teamMembers, users } from '#lib/db/schema.ts';
 import { eq, and } from 'drizzle-orm';
 import { AuthorizationError, requireAdminUser, route } from '#lib/server/auth.ts';
+import { revokeKeysOf } from '#lib/server/api-keys.ts';
 
 /**
  * The team, for a caller allowed to manage who is in it.
@@ -84,6 +85,7 @@ export const DELETE: RequestHandler = route(async (event) => {
   await db
     .delete(teamMembers)
     .where(and(eq(teamMembers.teamId, team.id), eq(teamMembers.userId, memberId)));
+  revokeKeysOf(memberId, team.id);
 
   return json({ success: true, message: 'Member removed' });
 });

@@ -71,6 +71,7 @@ export const POST: RequestHandler = route(async (event) => {
     teamId,
     expiresAt: null,
     createdAt: new Date(),
+    createdBy: user.id,
   });
 
   const origin = url.origin;

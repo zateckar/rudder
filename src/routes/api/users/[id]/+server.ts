@@ -6,6 +6,7 @@ import { eq } from 'drizzle-orm';
 import { hashPassword, validatePassword, verifyPassword } from '#lib/auth/index.ts';
 import { parseJsonBody, schemas } from '#lib/server/validation.ts';
 import { requireAdminUser, requireUser, route } from '#lib/server/auth.ts';
+import { revokeKeysOf } from '#lib/server/api-keys.ts';
 import { z } from 'zod';
 
 /**
@@ -192,6 +193,9 @@ export const PATCH: RequestHandler = route(async (event) => {
   }
 
   await db.update(users).set(updates).where(eq(users.id, targetId));
+  // Global keys are admin-only to mint; one held by someone no longer an admin
+  // would keep the cross-team access the demotion took away.
+  if (updates.role === 'member' && targetUser.role === 'admin') revokeKeysOf(targetId, null);
 
   // A password change has to evict the sessions minted under the old one, or
   // resetting a compromised account's password leaves the attacker signed in

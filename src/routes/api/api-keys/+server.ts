@@ -89,6 +89,7 @@ export const POST: RequestHandler = route(async (event) => {
     teamId: teamId || null,
     expiresAt,
     createdAt: new Date(),
+    createdBy: ctx.user.id,
   });
 
   return json({
