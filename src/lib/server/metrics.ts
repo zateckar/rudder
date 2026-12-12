@@ -580,7 +580,7 @@ function downsampleStatement(table: keyof typeof DOWNSAMPLE) {
  * For data older than 7 days, keep only 1 sample per hour (downsampling)
  * to preserve trending ability while dramatically reducing storage.
  */
-async function pruneOldData(): Promise<void> {
+export async function pruneOldData(): Promise<void> {
   const retentionDays = await getRetentionDays();
   const cutoff = new Date(Date.now() - retentionDays * 86_400_000);
   const cutoffUnix = Math.floor(cutoff.getTime() / 1000);
@@ -602,12 +602,25 @@ async function pruneOldData(): Promise<void> {
   // Only downsample if the downsample window is still within the retention window
   if (downsampleCutoff <= cutoff) return;
 
-  for (const table of Object.keys(DOWNSAMPLE) as Array<keyof typeof DOWNSAMPLE>) {
-    try {
-      downsampleStatement(table).run(downsampleUnix, cutoffUnix);
-    } catch (e) {
-      console.error(`[metrics] Failed to downsample ${table}:`, (e as any).message || e);
+  // Thins what lies between the retention cutoff and seven days ago, bound as
+  // (from, to). The arguments used to be the other way round, an empty range,
+  // so nothing was ever downsampled and every sample stayed at full resolution.
+  //
+  // A day at a time, yielding in between, because SQLite is synchronous here:
+  // the first run after that fix thins up to three weeks of per-minute samples,
+  // which in one statement would hold the event loop for as long as it took.
+  // Slices end on hour boundaries so no hour is split between two of them.
+  const end = downsampleUnix - (downsampleUnix % 3600);
+  for (let to = end; to > cutoffUnix; to -= 86_400) {
+    const from = Math.max(cutoffUnix, to - 86_400);
+    for (const table of Object.keys(DOWNSAMPLE) as Array<keyof typeof DOWNSAMPLE>) {
+      try {
+        downsampleStatement(table).run(from, to);
+      } catch (e) {
+        console.error(`[metrics] Failed to downsample ${table}:`, (e as any).message || e);
+      }
     }
+    await Bun.sleep(0);
   }
 }
 
