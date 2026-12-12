@@ -4,7 +4,7 @@ import { workers } from '#lib/db/schema.ts';
 import { eq } from 'drizzle-orm';
 import { executeSSHCommand, testSSHConnection } from '#lib/server/ssh.ts';
 import { generateProvisioningScript, type ProvisioningOptions } from '#lib/server/provisioning/index.ts';
-import { readRuntimePackages } from '#lib/server/provisioning/worker-runtime-package.ts';
+import { readRuntimePackage, runtimeArchitecture } from '#lib/server/provisioning/worker-runtime-package.ts';
 import { routeGroupsForWorker, tokenForwardingApps } from '#lib/server/traefik-config.ts';
 import { env } from '#lib/server/env.ts';
 import { randomBytes } from 'crypto';
@@ -304,6 +304,21 @@ export const POST: RequestHandler = route(async (event) => {
             ? tokenForwardingApps(await routeGroupsForWorker(worker.id), true)
             : [];
 
+          const sshTarget = {
+            host: worker.hostname,
+            port: worker.sshPort,
+            username: worker.sshUser,
+            privateKey,
+          };
+          // Ask first so the script carries one runtime package rather than
+          // both. An unknown answer sends none, and the script reports that.
+          const machine = await executeSSHCommand(sshTarget, 'uname -m').catch(() => null);
+          const architecture = machine?.exitCode === 0 ? runtimeArchitecture(machine.stdout) : undefined;
+          if (!architecture) {
+            console.warn(`[provision] Could not identify a supported architecture for worker ${worker.name}; ` +
+              'skipping the app runtime package.');
+          }
+
           const script = generateProvisioningScript(worker.name, {
             baseDomain: worker.baseDomain || undefined,
             bouncerKey,
@@ -313,20 +328,11 @@ export const POST: RequestHandler = route(async (event) => {
             routingConfig,
             workerToken,
             appsecConfig,
-            runtimePackages: await readRuntimePackages(),
+            runtimePackage: architecture ? await readRuntimePackage(architecture) : undefined,
             applyUpdates,
           });
-          
-          const result = await executeSSHCommand(
-            {
-              host: worker.hostname,
-              port: worker.sshPort,
-              username: worker.sshUser,
-              privateKey,
-            },
-            `sudo bash -s`,
-            script
-          );
+
+          const result = await executeSSHCommand(sshTarget, `sudo bash -s`, script);
 
           // The script echoes the mTLS client key and the bouncer key on stdout;
           // logging that tail verbatim wrote a worker's root-equivalent private

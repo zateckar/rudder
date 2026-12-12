@@ -1,6 +1,6 @@
 import { ROUTE_ENTRYPOINTS } from '../deploy/plan';
 import { routerName } from '../domains';
-import type { RuntimePackages } from './worker-runtime-package';
+import type { RuntimePackage } from './worker-runtime-package';
 import { generateAppsecConfig } from '../appsec';
 import {
   FORWARDED_IDENTITY_HEADERS,
@@ -355,7 +355,8 @@ export function renderGlobalOidcConfig(
 }
 
 export interface ProvisioningOptions {
-  runtimePackages?: RuntimePackages;
+  /** Only the worker's own architecture: each package is several MB of base64. */
+  runtimePackage?: RuntimePackage;
   baseDomain?: string;
   bouncerKey?: string;
   oidcConfig?: GlobalOidcConfig;
@@ -445,7 +446,7 @@ export function generateProvisioningScript(
     routingConfig,
     workerToken,
     appsecConfig,
-    runtimePackages,
+    runtimePackage,
     applyUpdates = true,
   } = options;
   const bouncerKey = bouncerKeyParam || '';
@@ -497,10 +498,10 @@ export function generateProvisioningScript(
 
   // Build provision.sh placeholder map
   const provisionVars: Record<string, string> = {
-    APP_RUNTIME_AMD64_SHA256: runtimePackages?.amd64.sha256 ?? '',
-    APP_RUNTIME_AMD64_B64: runtimePackages?.amd64.base64 ?? '',
-    APP_RUNTIME_ARM64_SHA256: runtimePackages?.arm64.sha256 ?? '',
-    APP_RUNTIME_ARM64_B64: runtimePackages?.arm64.base64 ?? '',
+    APP_RUNTIME_AMD64_SHA256: runtimePackage?.architecture === 'amd64' ? runtimePackage.sha256 : '',
+    APP_RUNTIME_AMD64_B64: runtimePackage?.architecture === 'amd64' ? runtimePackage.base64 : '',
+    APP_RUNTIME_ARM64_SHA256: runtimePackage?.architecture === 'arm64' ? runtimePackage.sha256 : '',
+    APP_RUNTIME_ARM64_B64: runtimePackage?.architecture === 'arm64' ? runtimePackage.base64 : '',
     WORKER_NAME: workerName,
     BOUNCER_KEY: bouncerKey,
     BASE_DOMAIN: baseDomain || '',

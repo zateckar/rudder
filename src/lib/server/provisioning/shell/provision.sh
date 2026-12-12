@@ -65,7 +65,8 @@ step_app_runtime_package() (
     *) echo "App runtime is unavailable on this worker architecture"; return 0 ;;
   esac
   if [ -z "$expected" ]; then
-    echo "This Rudder build has no app runtime package"
+    # The control plane sends only the package for the architecture it detected.
+    echo "No app runtime package was sent for $arch"
     return 0
   fi
   [[ "$expected" =~ ^[a-f0-9]{64}$ ]] || return 1

@@ -2,9 +2,25 @@ import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 
-export type RuntimePackages = Record<'amd64' | 'arm64', { sha256: string; base64: string }>;
+export type RuntimeArchitecture = 'amd64' | 'arm64';
+export const RUNTIME_ARCHITECTURES: readonly RuntimeArchitecture[] = ['amd64', 'arm64'];
 
-async function readArchive(directory: string, architecture: keyof RuntimePackages): Promise<Buffer | undefined> {
+export interface RuntimePackage {
+  architecture: RuntimeArchitecture;
+  sha256: string;
+  base64: string;
+}
+
+/** Map a worker's `uname -m`. Other machines have no package. */
+export function runtimeArchitecture(machine: string): RuntimeArchitecture | undefined {
+  switch (machine.trim()) {
+    case 'x86_64': return 'amd64';
+    case 'aarch64':
+    case 'arm64': return 'arm64';
+  }
+}
+
+async function readArchive(directory: string, architecture: RuntimeArchitecture): Promise<Buffer | undefined> {
   try {
     return await readFile(resolve(directory, `${architecture}.tar.gz`));
   } catch (error) {
@@ -13,14 +29,35 @@ async function readArchive(directory: string, architecture: keyof RuntimePackage
   }
 }
 
-/** Read the pair bundled by the control-plane build. Source installs may omit it. */
-export async function readRuntimePackages(directory = resolve('worker-assets')): Promise<RuntimePackages | undefined> {
-  const [amd64, arm64] = await Promise.all([readArchive(directory, 'amd64'), readArchive(directory, 'arm64')]);
-  if (!amd64 && !arm64) return undefined;
-  if (!amd64?.length || !arm64?.length) throw new Error('Incomplete Rudder worker runtime packages');
-  const encode = (archive: Buffer) => ({
+async function loadRuntimePackage(directory: string, architecture: RuntimeArchitecture): Promise<RuntimePackage | undefined> {
+  const archives = await Promise.all(RUNTIME_ARCHITECTURES.map((arch) => readArchive(directory, arch)));
+  if (archives.every((archive) => !archive)) return undefined;
+  // The image build always produces both, so one missing means a broken build.
+  if (archives.some((archive) => !archive?.length)) throw new Error('Incomplete Rudder worker runtime packages');
+  const archive = archives[RUNTIME_ARCHITECTURES.indexOf(architecture)]!;
+  return {
+    architecture,
     sha256: createHash('sha256').update(archive).digest('hex'),
     base64: archive.toString('base64').replace(/.{1,120}/g, '$&\n').trimEnd(),
-  });
-  return { amd64: encode(amd64), arm64: encode(arm64) };
+  };
+}
+
+// The archives ship inside the image and never change while it runs.
+const loaded = new Map<string, RuntimePackage>();
+
+/**
+ * The package for one worker architecture, bundled by the control-plane build
+ * under `worker-assets` in the working directory (`/app` in the image). Source
+ * installs may omit both archives, which yields `undefined`.
+ */
+export async function readRuntimePackage(
+  architecture: RuntimeArchitecture,
+  directory = resolve('worker-assets'),
+): Promise<RuntimePackage | undefined> {
+  const key = `${directory}\0${architecture}`;
+  const cached = loaded.get(key);
+  if (cached) return cached;
+  const runtimePackage = await loadRuntimePackage(directory, architecture);
+  if (runtimePackage) loaded.set(key, runtimePackage);
+  return runtimePackage;
 }
