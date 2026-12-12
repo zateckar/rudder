@@ -12,8 +12,30 @@ import {
   generateAppsecConfig,
   parseAppsecRules,
   parseRuleList,
+  restrictToSources,
   serializeAppsecRules,
 } from './appsec';
+
+describe('restrictToSources', () => {
+  test('keeps only decisions and ban history for the application\'s own sources', () => {
+    const decisions = [
+      { id: 1, value: '198.51.100.7' },
+      { id: 2, value: '203.0.113.9' },
+    ];
+    const banHistory = {
+      '198.51.100.7': { at: '2026-12-01T00:00:00Z', scenario: 's', expired: true },
+      '203.0.113.9': { at: '2026-12-01T00:00:00Z', scenario: 's', expired: true },
+    };
+    const visible = restrictToSources(decisions, banHistory, ['198.51.100.7']);
+    expect(visible.decisions).toEqual([{ id: 1, value: '198.51.100.7' }]);
+    expect(Object.keys(visible.banHistory)).toEqual(['198.51.100.7']);
+  });
+
+  test('shows nothing when the application has no sources', () => {
+    const visible = restrictToSources([{ id: 1, value: '198.51.100.7' }], {}, []);
+    expect(visible).toEqual({ decisions: [], banHistory: {} });
+  });
+});
 
 describe('parseRuleList', () => {
   test('reads CRS numbers and hub rule names, in the order given', () => {

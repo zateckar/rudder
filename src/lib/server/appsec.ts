@@ -320,6 +320,24 @@ export function generateAppsecConfig(exclusions: AppsecExclusion[]): string {
  * the application's because a container is draining, and an exclusion that
  * vanished mid-deploy would ban whoever was using it at the time.
  */
+/**
+ * Narrow worker-wide decisions and ban history to the addresses that hit one
+ * application. A decision is by source address across the whole worker, so
+ * without this a team reads other teams' probing traffic and their bans
+ * through the same response.
+ */
+export function restrictToSources<D extends { value: string }, H>(
+  decisions: D[],
+  banHistory: Record<string, H>,
+  sourceIps: Iterable<string>,
+): { decisions: D[]; banHistory: Record<string, H> } {
+  const own = new Set(sourceIps);
+  return {
+    decisions: decisions.filter((decision) => own.has(decision.value)),
+    banHistory: Object.fromEntries(Object.entries(banHistory).filter(([address]) => own.has(address))),
+  };
+}
+
 export async function applicationHostnames(applicationId: string): Promise<string[]> {
   const [{ db }, { applications, containers }, { eq }] = await Promise.all([
     import('#lib/db/index.ts'),

@@ -4,7 +4,7 @@ import { db } from '#lib/db/index.ts';
 import { workers } from '#lib/db/schema.ts';
 import { eq } from 'drizzle-orm';
 import { requireApplication, route } from '#lib/server/auth.ts';
-import { applicationHostnames, parseAppsecRules } from '#lib/server/appsec.ts';
+import { applicationHostnames, parseAppsecRules, restrictToSources } from '#lib/server/appsec.ts';
 import { withPodman } from '#lib/server/podman-client.ts';
 import {
   crowdsecReadError,
@@ -118,12 +118,10 @@ export const GET: RequestHandler = route(async (event) => {
 
       // Active bans, on the same connection.
       //
-      // Every one of them applies to this application: a decision is by source
-      // address across the whole worker, so an address banned while probing
-      // some other application is an address that cannot reach this one either.
-      // Matches say what the WAF noticed; decisions say who is actually being
-      // turned away, and an application owner asking "why can't this user reach
-      // us" needs the second, not the first.
+      // A decision is worker-wide: it is by source address across every
+      // application on the worker. So it is filtered to this application's own
+      // sources below for everyone but an admin, rather than here, because the
+      // full list is still needed to be read once.
       try {
         const read = decisionsFromExec(
           await session.exec(['cscli', 'decisions', 'list', '-o', 'json']),
@@ -144,6 +142,18 @@ export const GET: RequestHandler = route(async (event) => {
     restarting = isRestartSymptom(err);
   }
 
+  // Lifting a ban is worker-wide, so it stays an admin action. Read here so the
+  // visibility decision below uses the same answer.
+  const isAdmin = event.locals.auth?.user.role === 'admin';
+
+  // Decisions and ban history are read worker-wide. Team members get only the
+  // addresses that actually hit this application, so another team's probing
+  // traffic and its bans are not visible through this route. Admins see the
+  // worker's full list, which they need to lift bans at all.
+  const visible = isAdmin
+    ? { decisions, banHistory }
+    : restrictToSources(decisions, banHistory, sources.map((source) => source.sourceIp));
+
   // What is already off, so the page can say so. Alerts are historical: a rule
   // disabled a minute ago still appears in everything CrowdSec recorded before
   // that, and offering "Disable" again for it reads as the click not having
@@ -151,8 +161,8 @@ export const GET: RequestHandler = route(async (event) => {
   return json({
     sources,
     disabledRules: parseAppsecRules(application.appsecDisabledRules).map(String),
-    decisions,
-    banHistory,
+    decisions: visible.decisions,
+    banHistory: visible.banHistory,
     // Kept apart from `error`: the matches and the bans are two reads, and one
     // failing should not blank the other. A page that showed no bans because
     // the *alerts* query failed would be reassuring and wrong.
@@ -165,7 +175,7 @@ export const GET: RequestHandler = route(async (event) => {
     restarting,
     // Lifting a ban is worker-wide, so it stays an admin action. The page needs
     // to know in order to offer it, rather than showing a button that 403s.
-    canLiftDecisions: event.locals.auth?.user.role === 'admin',
+    canLiftDecisions: isAdmin,
     workerId: worker.id,
     available: error === '',
     error,
