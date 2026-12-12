@@ -160,8 +160,15 @@ on that:
 
 So: **do not scale the deployment past one replica**, and do not run two
 containers against the same data volume. The Kubernetes manifest below sets
-`replicas: 1` deliberately. Nothing enforces this at runtime — it is the one
-constraint the code cannot check for you.
+`replicas: 1` and `strategy: Recreate` deliberately.
+
+Rudder enforces this at startup. It holds a lease in its database and renews
+it every 15 seconds. A second process using the same database logs which host
+and PID holds the lease and exits. The lease is released on a clean exit.
+After a crash, a process on the same host, including a restarted container,
+takes over at once. A process on another host waits until the lease is 60
+seconds old, so a pod rescheduled after a node failure may restart a few times
+before it starts. A process that loses its lease to another also exits.
 
 ### Kubernetes
 
@@ -209,6 +216,7 @@ The GitHub Actions workflow (`.github/workflows/docker-publish.yml`) automatical
 | `VOLUME_TOOL_IMAGE` | No | `docker.io/library/busybox:1.36` | Image for the throwaway container that backs up, restores and copies a volume. Podman exposes no way to read a volume except through a container that mounts it, so these operations need one; it must provide a shell and `cp`, and is pulled on the worker on first use. |
 | `BODY_SIZE_LIMIT` | No | `512K` (adapter-node's own default) | Largest request body accepted. This is what caps a **volume restore**, which uploads the whole archive in one request — at the default, any real restore is rejected before the route runs. Accepts `K`/`M`/`G` or `Infinity`. If you are behind a proxy, raise its limit too (`nginx.ingress.kubernetes.io/proxy-body-size`), or the proxy rejects the upload first with a 413 that says nothing about volumes. |
 | `ALLOW_INSECURE_PODMAN` | No | `false` | Permit talking to a worker's Podman API without mTLS, **and** skip verification of the worker's TLS certificate. Development only — with this set, anything on the network path can impersonate a worker and drive its root-equivalent API. |
+| `RUDDER_BACKGROUND_JOBS` | No | `on`, but `off` under `bun run dev` | `on` or `off`. Controls the jobs that act on workers and outside services: metrics collection, alert notifications, scheduled backups and automatic image updates. The dev server defaults to `off` so a copy of a production database cannot drive its real workers from a laptop. |
 | `WORKER_REGISTRATION_SECRET` | No | — | Enables worker self-registration (`POST /api/workers/register`). Shared by every worker, so it only switches the endpoint on: the request must *also* carry the worker's own `configToken` as `workerToken`, which is what identifies which worker is calling. |
 | `OIDC_GOOGLE_CLIENT_ID` | No | — | Google OAuth client ID. |
 | `OIDC_GOOGLE_CLIENT_SECRET` | No | — | Google OAuth client secret. |

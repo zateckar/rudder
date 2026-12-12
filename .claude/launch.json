@@ -7,6 +7,17 @@
       "runtimeArgs": ["--bun", "vite", "dev"],
       "port": 7244,
       "autoPort": true
+    },
+    {
+      "name": "rudder-dev-scratch",
+      "runtimeExecutable": "pwsh",
+      "runtimeArgs": [
+        "-NoProfile",
+        "-Command",
+        "$env:DATABASE_URL = Join-Path $env:TEMP 'rudder-dev-scratch/rudder.db'; $env:ADMIN_PASSWORD = 'scratch-dev-only'; bun --bun vite dev"
+      ],
+      "port": 7244,
+      "autoPort": true
     }
   ]
 }

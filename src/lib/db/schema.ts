@@ -784,6 +784,18 @@ export const backupConfig = sqliteTable('backup_config', {
 });
 
 /** Key-value system settings */
+/**
+ * The one control-plane process allowed to use this database, renewed by a
+ * heartbeat. A single row (id 1). See src/lib/server/instance-lease.ts.
+ */
+export const instanceLease = sqliteTable('instance_lease', {
+  id: integer('id').primaryKey(),
+  owner: text('owner').notNull(),
+  hostname: text('hostname').notNull(),
+  pid: integer('pid').notNull(),
+  heartbeatAt: integer('heartbeat_at', { mode: 'timestamp_ms' }).notNull(),
+});
+
 export const systemSettings = sqliteTable('system_settings', {
   key: text('key').primaryKey(),
   value: text('value').notNull(),

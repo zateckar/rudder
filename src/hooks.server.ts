@@ -1,4 +1,7 @@
 import { sequence, type Handle } from '@sveltejs/kit/hooks';
+import { building, dev } from '$app/env';
+import { backgroundJobsEnabled } from '#lib/server/background-jobs.ts';
+import { holdInstanceLease } from '#lib/server/instance-lease.ts';
 import { db } from '#lib/db/index.ts';
 import { users, auditLogs, apiKeys } from '#lib/db/schema.ts';
 import { eq } from 'drizzle-orm';
@@ -209,6 +212,14 @@ if (legacyOidcIssuer) {
   }
 }
 
+// ── Single instance ──────────────────────────────────────────────────────────
+// Awaited before recovery, which would otherwise fail a deploy that another
+// process sharing this database is running. Exits if another process holds it.
+if (!building && !(globalThis as any).__instanceLeaseHeld) {
+  (globalThis as any).__instanceLeaseHeld = true;
+  await holdInstanceLease();
+}
+
 // ── Recovery from an interrupted deploy ──────────────────────────────────────
 // Before anything else touches the fleet: a deploy that was running when this
 // process last stopped left a `pending` deployment row and a `pending` container
@@ -226,9 +237,19 @@ import('#lib/server/geoip-policy-data.ts')
   .then(({ startGeographicRefresh }) => startGeographicRefresh())
   .catch((e) => console.error('[geoip] Failed to start database refresh:', e));
 
+// ── Jobs that act on workers and outside services ────────────────────────────
+// Off by default under the dev server; see background-jobs.ts.
+const backgroundJobs = backgroundJobsEnabled(process.env.RUDDER_BACKGROUND_JOBS, dev);
+if (!backgroundJobs && !(globalThis as any).__backgroundJobsNotice) {
+  (globalThis as any).__backgroundJobsNotice = true;
+  console.warn('[startup] Background jobs are off: no metrics collection, alerts, backups or image updates. ' +
+    (dev ? 'The dev server defaults to this so a copied database cannot act on its workers. ' : '') +
+    'Set RUDDER_BACKGROUND_JOBS=on to run them.');
+}
+
 // ── Background metrics collection ────────────────────────────────────────────
 // Guard against re-initialization (e.g. HMR hot reloads in dev)
-if (!(globalThis as any).__metricsStarted) {
+if (backgroundJobs && !(globalThis as any).__metricsStarted) {
   (globalThis as any).__metricsStarted = true;
   import('#lib/server/metrics.ts')
     .then(({ startMetricsCollection }) => startMetricsCollection())
@@ -239,7 +260,7 @@ if (!(globalThis as any).__metricsStarted) {
 // On its own timer rather than as the last step of the metrics cycle, so
 // raising `metrics_interval_seconds` no longer silently delays alerting by the
 // same amount. See the scheduler note in alerts.ts.
-if (!(globalThis as any).__alertsStarted) {
+if (backgroundJobs && !(globalThis as any).__alertsStarted) {
   (globalThis as any).__alertsStarted = true;
   import('#lib/server/alerts.ts')
     .then(({ startAlertEvaluation }) => startAlertEvaluation())
@@ -257,7 +278,7 @@ if (!(globalThis as any).__retentionStarted) {
 }
 
 // ── Backup scheduler ─────────────────────────────────────────────────────────
-if (!(globalThis as any).__backupStarted) {
+if (backgroundJobs && !(globalThis as any).__backupStarted) {
   (globalThis as any).__backupStarted = true;
   import('#lib/server/backup.ts')
     .then(({ startBackupScheduler }) => startBackupScheduler())
@@ -265,7 +286,7 @@ if (!(globalThis as any).__backupStarted) {
 }
 
 // ── Opt-in automatic image updates ────────────────────────────────────────────
-if (!(globalThis as any).__imageUpdatesStarted) {
+if (backgroundJobs && !(globalThis as any).__imageUpdatesStarted) {
   (globalThis as any).__imageUpdatesStarted = true;
   import('#lib/server/image-updates.ts')
     .then(({ startImageUpdateChecks }) => startImageUpdateChecks())
