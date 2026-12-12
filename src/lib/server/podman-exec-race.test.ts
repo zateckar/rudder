@@ -42,6 +42,8 @@ let startConnectionHeader: string | undefined;
 let startBody: Buffer | null = null;
 /** Whether exec start should never answer, like `sleep 999`. */
 let hangStart = false;
+/** What the logs endpoint answers with. */
+let logsBody: Buffer = Buffer.alloc(0);
 
 let server: net.Server;
 let client: PodmanClient;
@@ -93,6 +95,11 @@ function handle(socket: net.Socket, method: string, path: string): void {
 
   if (/^\/exec\/[^/]+\/json$/.test(path)) {
     json('200 OK', { Running: false, ExitCode: 0 });
+    return;
+  }
+
+  if (/^\/containers\/[^/]+\/logs$/.test(path) && method === 'GET') {
+    respond(socket, '200 OK', logsBody, 'application/vnd.docker.multiplexed-stream');
     return;
   }
 
@@ -167,6 +174,7 @@ beforeEach(() => {
   startConnectionHeader = undefined;
   startBody = null;
   hangStart = false;
+  logsBody = Buffer.alloc(0);
 });
 
 describe('execContainerHttp on a socket that died under it', () => {
@@ -203,6 +211,19 @@ describe('execContainerHttp on a socket that died under it', () => {
     await client.execContainerHttp('crowdsec', ['cscli', 'version']);
 
     expect(startConnectionHeader).toBe('close');
+  });
+});
+
+describe('getContainerLogs bounds', () => {
+  test('keeps at most 16 MiB of a log that is larger than that', async () => {
+    // 20 MiB of log in 1 MiB frames: the caller must not get, or buffer, all of it.
+    const frame = stdoutFrame('l'.repeat(1024 * 1024));
+    logsBody = Buffer.concat(Array.from({ length: 20 }, () => frame));
+
+    const logs = await client.getContainerLogs('crowdsec', { stdout: true, stderr: true });
+
+    expect(logs.length).toBeLessThanOrEqual(16 * 1024 * 1024);
+    expect(logs.length).toBeGreaterThan(15 * 1024 * 1024);
   });
 });
 

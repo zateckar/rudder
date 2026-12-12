@@ -432,6 +432,12 @@ export interface ExecResult {
 }
 
 /**
+ * Log bytes kept by `getContainerLogs`. Past this the rest of the log is dropped,
+ * which is only reached by a `tail`-less or very large request.
+ */
+const LOG_MAX_BYTES = 16 * 1024 * 1024;
+
+/**
  * Output kept from one exec. A command that prints more is cut off, so a
  * `yes` or a runaway log cannot grow the control plane's memory without bound.
  */
@@ -1420,13 +1426,27 @@ export class PodmanClient {
     return new Promise((resolve, reject) => {
       const req = reqModule.request(reqOptions, (res) => {
         const chunks: Buffer[] = [];
-        res.on('data', (chunk: Buffer) => chunks.push(chunk));
-        res.on('end', () => {
+        let bytes = 0;
+        const finish = () => {
           // Both streams, interleaved in the order Podman wrote them — the
           // caller asked for stdout *and* stderr and renders one text blob.
           const { stdout, stderr } = demultiplexExecStream(Buffer.concat(chunks));
           resolve(stderr ? stdout + stderr : stdout);
+        };
+        res.on('data', (chunk: Buffer) => {
+          if (bytes + chunk.length <= LOG_MAX_BYTES) {
+            chunks.push(chunk);
+            bytes += chunk.length;
+            return;
+          }
+          // Keep the first LOG_MAX_BYTES and stop reading. An unbounded log
+          // would otherwise be buffered whole before the caller saw any of it.
+          chunks.push(chunk.subarray(0, LOG_MAX_BYTES - bytes));
+          bytes = LOG_MAX_BYTES;
+          req.destroy();
+          finish();
         });
+        res.on('end', finish);
         res.on('error', reject);
       });
 

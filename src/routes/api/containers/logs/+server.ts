@@ -6,7 +6,13 @@ import { requireContainer, route } from '#lib/server/auth.ts';
 export const GET: RequestHandler = route(async (event) => {
   const { url } = event;
   const containerIdParam = url.searchParams.get('containerId');
-  const tail = parseInt(url.searchParams.get('tail') || '1000');
+  // `tail=0` and `tail=abc` used to reach Podman as no tail at all, which returns
+  // the whole log. Anything that is not a sensible line count gets the default
+  // or the nearest bound.
+  const parsedTail = Number.parseInt(url.searchParams.get('tail') ?? '', 10);
+  const tail = Number.isInteger(parsedTail)
+    ? Math.min(Math.max(parsedTail, 1), 10_000)
+    : 1000;
   const follow = url.searchParams.get('follow') === 'true';
 
   if (!containerIdParam) {
