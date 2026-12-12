@@ -126,4 +126,6 @@ test('authorization, deployment scope, and metadata fallback work through the tr
   const all = await (await workerTraffic(event(workerId, 'admin'))).json();
   expect(all.sources).toHaveLength(4);
   expect((await workerTraffic(event(workerId, 'admin', 'missing'))).status).toBe(404);
+  // The three reads above answered from one sample of the worker's log.
+  expect(remoteCommands).toHaveLength(1);
 });

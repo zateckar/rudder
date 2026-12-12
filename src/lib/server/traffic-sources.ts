@@ -14,7 +14,15 @@ type TrafficTarget = { worker: Worker; hosts?: ReadonlyMap<string, number> };
 
 const LOG_BYTES = 2 * 1024 * 1024;
 const MAX_SOURCES = 100;
+/**
+ * How long one read of a worker's access log answers for. Each read moves up
+ * to LOG_BYTES through the worker's Podman API, and every page showing traffic
+ * for the worker or any of its applications asks for it on load; a few seconds
+ * of staleness is invisible next to a log that spans hours.
+ */
+const SAMPLE_TTL_MS = 15_000;
 const pendingReads = new Map<string, Promise<SourceObservation[] | null>>();
+const recentReads = new Map<string, { at: number; observations: SourceObservation[] }>();
 
 export function trafficHost(value: string): string {
   return value.toLowerCase().replace(/:\d+$/, '').replace(/\.$/, '');
@@ -65,6 +73,9 @@ export function summarizeTraffic(
 }
 
 function readWorkerTraffic(worker: Worker): Promise<SourceObservation[] | null> {
+  const now = Date.now();
+  const recent = recentReads.get(worker.id);
+  if (recent && now - recent.at < SAMPLE_TTL_MS) return Promise.resolve(recent.observations);
   const pending = pendingReads.get(worker.id);
   if (pending) return pending;
   const read = withPodman(worker, async (client) => {
@@ -72,7 +83,13 @@ function readWorkerTraffic(worker: Worker): Promise<SourceObservation[] | null> 
       'tail', '-c', String(LOG_BYTES), '/var/log/traefik/access.log',
     ]);
     return result.exitCode === 0 ? parseAccessLog(result.stdout) : null;
-  }).catch(() => null).finally(() => pendingReads.delete(worker.id));
+  }).catch(() => null).then((observations) => {
+    // Only successes are kept: a worker that could not be read is asked again
+    // next time rather than reported unavailable for the rest of the window.
+    for (const [id, entry] of recentReads) if (now - entry.at >= SAMPLE_TTL_MS) recentReads.delete(id);
+    if (observations) recentReads.set(worker.id, { at: Date.now(), observations });
+    return observations;
+  }).finally(() => pendingReads.delete(worker.id));
   pendingReads.set(worker.id, read);
   return read;
 }
