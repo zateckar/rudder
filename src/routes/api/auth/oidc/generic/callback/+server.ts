@@ -39,14 +39,17 @@ function decodeJwtPayload(token: string): Record<string, any> | null {
  */
 async function refreshOidcProfile(
   userId: string,
-  profile: { email: string; username?: string; fullName: string },
+  profile: { email: string; emailVerified: boolean; username?: string; fullName: string },
 ): Promise<void> {
   const current = await db.select().from(users).where(eq(users.id, userId)).get();
   if (!current) return;
 
   const changes: Partial<typeof users.$inferInsert> = {};
   if (profile.fullName && profile.fullName !== current.fullName) changes.fullName = profile.fullName;
-  if (profile.email && profile.email !== current.email) changes.email = profile.email;
+  // Only an address the provider verified. Linking a local account by email
+  // already requires that, and an unverified one copied here would become the
+  // address that later links are matched against.
+  if (profile.email && profile.emailVerified && profile.email !== current.email) changes.email = profile.email;
   if (profile.username && profile.username !== current.username) changes.username = profile.username;
 
   if (Object.keys(changes).length === 0) return;
@@ -287,7 +290,9 @@ export async function GET({ url, cookies }: { url: URL; cookies: any }) {
   });
 
   const { userId } = account;
-  if (account.refreshProfile) await refreshOidcProfile(userId, { email, username, fullName });
+  if (account.refreshProfile) {
+    await refreshOidcProfile(userId, { email, emailVerified: userInfo.email_verified === true, username, fullName });
+  }
 
   // Create session
   const sessionId = await createSession(userId);
