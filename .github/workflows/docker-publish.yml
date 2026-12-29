@@ -47,6 +47,11 @@ jobs:
       - name: Tests
         run: bun test src scripts/crowdsec-learning-alerts.test.ts scripts/crowdsec-learning-compare.test.ts
 
+      # Type checking alone misses incompatibilities in Vite's Bun runtime,
+      # including the TypeScript 7 compiler bridge on Linux.
+      - name: Check production build on Linux
+        run: bun run build
+
   worker-runtime:
     name: Worker runtime (Go)
     runs-on: ubuntu-latest
