@@ -304,6 +304,8 @@ function oidcHeadersBlock(tokens?: AppTokenHeaders): string {
     .join('\n');
 }
 
+const OIDC_COOKIE_MAX_AGE_SECONDS = 7 * 24 * 60 * 60;
+
 /**
  * Render one `traefik-oidc-auth` middleware, indented under `http.middlewares`.
  *
@@ -320,6 +322,7 @@ function renderOidcMiddleware(
 ): string {
   return replacePlaceholders(globalOidcMiddlewareTemplate, {
     OIDC_MIDDLEWARE_NAME: name,
+    OIDC_COOKIE_MAX_AGE: String(OIDC_COOKIE_MAX_AGE_SECONDS),
     BASE_DOMAIN: baseDomain,
     OIDC_PROVIDER_URL: normalizeIssuerUrl(oidcConfig.providerURL) ?? oidcConfig.providerURL,
     OIDC_CLIENT_ID: oidcConfig.clientID,
@@ -836,11 +839,15 @@ export function generateTraefikLabelsForApp(
     labels[`${p}.SessionCookie.Secure`] = 'true';
     labels[`${p}.SessionCookie.HttpOnly`] = 'true';
     labels[`${p}.SessionCookie.SameSite`] = 'lax';
+    labels[`${p}.SessionCookie.MaxAge`] = String(OIDC_COOKIE_MAX_AGE_SECONDS);
 
     const scopes = cfg.scopes?.length ? cfg.scopes : ['openid', 'profile', 'email'];
     scopes.forEach((scope, i) => {
       labels[`${p}.Scopes[${i}]`] = scope;
     });
+    if (!scopes.includes('offline_access')) {
+      labels[`${p}.Scopes[${scopes.length}]`] = 'offline_access';
+    }
 
     // Claim assertions are only re-evaluated per request when asked; without
     // this a session minted before a claim changed keeps its access.

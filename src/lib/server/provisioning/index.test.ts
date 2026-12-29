@@ -262,15 +262,19 @@ describe('generateTraefikLabelsForApp — per-app OIDC plugin config', () => {
     expect(oidcLabels({ callbackURL: '/custom/cb' })[`${prefix}.CallbackUri`]).toBe('/custom/cb');
   });
 
-  test('defaults scopes and allows overriding them', () => {
+  test('sets a seven-day cookie and requests offline access with default or custom scopes', () => {
     const defaults = oidcLabels();
+    expect(defaults[`${prefix}.SessionCookie.MaxAge`]).toBe('604800');
     expect(defaults[`${prefix}.Scopes[0]`]).toBe('openid');
     expect(defaults[`${prefix}.Scopes[1]`]).toBe('profile');
     expect(defaults[`${prefix}.Scopes[2]`]).toBe('email');
+    expect(defaults[`${prefix}.Scopes[3]`]).toBe('offline_access');
 
     const custom = oidcLabels({ scopes: ['openid', 'groups'] });
     expect(custom[`${prefix}.Scopes[1]`]).toBe('groups');
-    expect(custom[`${prefix}.Scopes[2]`]).toBeUndefined();
+    expect(custom[`${prefix}.Scopes[2]`]).toBe('offline_access');
+    const explicit = oidcLabels({ scopes: ['openid', 'offline_access'] });
+    expect(explicit[`${prefix}.Scopes[2]`]).toBeUndefined();
   });
 
   test('re-checks claims on every request', () => {
@@ -363,6 +367,8 @@ describe('renderGlobalOidcConfig', () => {
 
   test('shares the session cookie across every subdomain', () => {
     expect(mw.SessionCookie.Domain).toBe('.apps.example.com');
+    expect(mw.SessionCookie.MaxAge).toBe(604800);
+    expect(mw.Scopes).toEqual(['openid', 'profile', 'email', 'offline_access']);
     expect(mw.SessionCookie.Secure).toBe(true);
     expect(mw.SessionCookie.HttpOnly).toBe(true);
   });

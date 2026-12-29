@@ -179,7 +179,11 @@ function applyIndexedPath(root: any, path: string[], value: string): void {
 
     if (index === null) {
       if (last) {
-        node[key] = value === 'true' ? true : value === 'false' ? false : value;
+        if (key === 'MaxAge' && path[i - 1] === 'SessionCookie') {
+          node[key] = Number(value);
+        } else {
+          node[key] = value === 'true' ? true : value === 'false' ? false : value;
+        }
       } else {
         node[key] ??= {};
         node = node[key];

@@ -141,7 +141,8 @@ describe('labelsToDynamicConfig — middlewares', () => {
       }),
     );
     const plugin = doc.http.middlewares['shop-oidc'].plugin['traefik-oidc-auth'];
-    expect(plugin.Scopes).toEqual(['openid', 'profile', 'email']);
+    expect(plugin.Scopes).toEqual(['openid', 'profile', 'email', 'offline_access']);
+    expect(plugin.SessionCookie.MaxAge).toBe(604800);
     expect(plugin.Authorization.AssertClaims[0].Name).toBe('email');
     expect(plugin.Authorization.AssertClaims[0].AnyOf).toEqual([
       'a@example.com',

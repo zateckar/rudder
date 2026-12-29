@@ -13,6 +13,7 @@
             - openid
             - profile
             - email
+            - offline_access
           # Absolute callback URL: the plugin intercepts this exact host+path and
           # always sends it as redirect_uri, so the IdP needs one registration for
           # every application on this worker.  The original request URL (host and
@@ -20,6 +21,7 @@
           # redirect the user back to the app they came from.
           CallbackUri: "https://auth.{{BASE_DOMAIN}}{{OIDC_CALLBACK_PATH}}"
           SessionCookie:
+            MaxAge: {{OIDC_COOKIE_MAX_AGE}}
             Domain: ".{{BASE_DOMAIN}}"
             Path: "/"
             Secure: true
