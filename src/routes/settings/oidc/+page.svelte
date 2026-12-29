@@ -78,10 +78,10 @@
 </div>
 
 <div class="form-container">
-  <form method="POST" action="?/save" use:enhance={() => {
+  <form method="POST" action="?/save" {@attach enhance(() => {
     saving = true;
     return async ({ update }) => { await update(); saving = false; };
-  }}>
+  })}>
 
     <!-- Enable toggle -->
     <div class="form-section">
@@ -264,7 +264,7 @@
   </form>
 
   {#if data.legacyOidcLinks.length && cfg?.issuerUrl}
-    <form method="POST" action="?/migrateLegacy" use:enhance class="test-section">
+    <form method="POST" action="?/migrateLegacy" {@attach enhance()} class="test-section">
       <h3>Migrate existing OIDC links</h3>
       <p>Verify the original issuer before switching providers. The saved issuer is <code>{cfg.issuerUrl}</code>.</p>
       <input type="hidden" name="issuer" value={cfg.issuerUrl} />
@@ -274,7 +274,7 @@
       </label>
       <button class="btn-secondary" type="submit">Migrate links</button>
     </form>
-    <form method="POST" action="?/migrateLegacyAccount" use:enhance class="test-section">
+    <form method="POST" action="?/migrateLegacyAccount" {@attach enhance()} class="test-section">
       <h3>Migrate an individual OIDC link</h3>
       <p>Use this for an ambiguous legacy link after verifying the account’s exact subject at the saved issuer.</p>
       <input type="hidden" name="issuer" value={cfg.issuerUrl} />

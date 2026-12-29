@@ -218,8 +218,8 @@
       </thead>
       <tbody>
         {#each data.volumes as volume}
-          {@const team = data.teams.find(t => t.id === volume.teamId)}
-          {@const worker = data.workers.find(w => w.id === volume.workerId)}
+          {const team = $derived(data.teams.find(t => t.id === volume.teamId))}
+          {const worker = $derived(data.workers.find(w => w.id === volume.workerId))}
           <tr>
             <td class="name-cell">{volume.name}</td>
             <td class="path-cell">{volume.containerPath}</td>
@@ -325,7 +325,7 @@
               {#if v.origin === 'foreign'}
                 <span class="state warn" title="The name belongs to another application; deploys refuse to mount it">another application's</span>
               {:else}
-                <span class="state" class:warn={v.state === 'broken' || v.state === 'in use elsewhere'} class:ok={v.state === 'in use'}>{v.state}</span>
+                <span class={['state', { warn: v.state === 'broken' || v.state === 'in use elsewhere', ok: v.state === 'in use' }]}>{v.state}</span>
                 {#if !v.declared}<span class="state warn">left over</span>{/if}
               {/if}
               {#if v.alsoDeclaredBy.length}

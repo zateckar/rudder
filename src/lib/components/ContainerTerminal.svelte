@@ -1,13 +1,12 @@
 <script lang="ts">
-  import { onMount, onDestroy } from 'svelte';
+  import { onDestroy } from 'svelte';
   
   let { containerId } = $props();
   let terminalElement = $state<HTMLElement | null>(null);
-  let containerRef = $state<HTMLElement | null>(null);
   let logViewerRef = $state<HTMLElement | null>(null);
   let term: any = null;
-  let fitAddon: any = null;
-  let resizeObserver: ResizeObserver | null = null;
+  let terminalReady = $state(false);
+  let terminalError = $state('');
   let activeTab = $state('logs');
   let commandInput = $state('');
   let commandHistory = $state<string[]>([]);
@@ -16,8 +15,7 @@
   /** Warn once per terminal session that this image has no shell. */
   let warnedNoShell = $state(false);
   let isStreaming = $state(false);
-  let lastWidth = 0;
-  let lastHeight = 0;
+  const logLimit = 10_000;
   let eventSource: EventSource | null = null;
 
   // Log viewer state
@@ -113,97 +111,60 @@
     return str.replace(/\x1b\[[0-9;]*m/g, '');
   }
 
-  onMount(async () => {
-    await initTerminal();
-  });
-
-  async function initTerminal() {
-    const { Terminal } = await import('@xterm/xterm');
-    const { FitAddon } = await import('@xterm/addon-fit');
-    await import('@xterm/xterm/css/xterm.css');
-
-    term = new Terminal({
-      theme: {
-        background: '#1e1e1e',
-        foreground: '#d4d4d4'
-      },
-      fontFamily: 'Menlo, Monaco, "Courier New", monospace',
-      fontSize: 13,
-      convertEol: true,
-      scrollback: 1000,
-    });
-
-    fitAddon = new FitAddon();
-    term.loadAddon(fitAddon);
-  }
-
-  function mountTerminal() {
-    if (!term || !terminalElement) return;
-    term.open(terminalElement);
-    setTimeout(() => {
-      if (fitAddon && containerRef) {
-        fitAddon.fit();
-        lastWidth = containerRef.clientWidth;
-        lastHeight = containerRef.clientHeight;
-      }
-    }, 100);
-
-    if (containerRef && !resizeObserver) {
-      resizeObserver = new ResizeObserver((entries) => {
-        for (const entry of entries) {
-          const newWidth = entry.contentRect.width;
-          const newHeight = entry.contentRect.height;
-          if (Math.abs(newWidth - lastWidth) > 10 || Math.abs(newHeight - lastHeight) > 10) {
-            lastWidth = newWidth;
-            lastHeight = newHeight;
-            if (fitAddon) {
-              fitAddon.fit();
-            }
-          }
-        }
-      });
-      resizeObserver.observe(containerRef);
-    }
-  }
-
-  // Mount terminal when switching to terminal tab
+  // The host element exists only on the terminal tab. Each mount owns one
+  // xterm instance, even when imports finish after the tab has been closed.
   $effect(() => {
-    if (activeTab === 'terminal' && terminalElement && term) {
-      // Small delay to ensure DOM element is rendered
-      requestAnimationFrame(() => {
-        mountTerminal();
+    const host = terminalElement;
+    if (!host) return;
+    let disposed = false;
+    let observer: ResizeObserver | undefined;
+    terminalError = '';
+    void Promise.all([
+      import('@xterm/xterm'), import('@xterm/addon-fit'), import('@xterm/xterm/css/xterm.css'),
+    ]).then(([{ Terminal }, { FitAddon }]) => {
+      if (disposed) return;
+      term = new Terminal({
+        theme: { background: '#1e1e1e', foreground: '#d4d4d4' },
+        fontFamily: 'Menlo, Monaco, "Courier New", monospace',
+        fontSize: 13, convertEol: true, scrollback: 1000,
       });
-    }
+      const fit = new FitAddon();
+      term.loadAddon(fit);
+      term.open(host);
+      fit.fit();
+      observer = new ResizeObserver(() => { if (!disposed) fit.fit(); });
+      observer.observe(host);
+      term.writeln('\x1b[36mContainer Terminal - Type commands below\x1b[0m');
+      term.writeln('Each command runs separately. Working directory and environment changes do not persist.');
+      terminalReady = true;
+    }).catch(e => {
+      if (!disposed) terminalError = e.message || 'Terminal initialization failed';
+    });
+    return () => {
+      disposed = true;
+      observer?.disconnect();
+      term?.dispose();
+      term = null;
+      terminalReady = false;
+    };
   });
 
-  onDestroy(() => {
-    stopStreaming();
-    if (resizeObserver) {
-      resizeObserver.disconnect();
-    }
-    if (term) {
-      term.dispose();
-    }
-  });
+  onDestroy(stopStreaming);
 
   function startStreamingLogs() {
     stopStreaming();
     logLines = [];
     isStreaming = true;
 
-    const tail = tailCount === 'all' ? '0' : tailCount;
-    eventSource = new EventSource(`/api/containers/logs?containerId=${containerId}&tail=${tail}&follow=true`);
-    
-    let firstMessage = true;
+    const params = new URLSearchParams({ containerId, tail: tailCount, follow: 'true' });
+    const stream = new EventSource(`/api/containers/logs?${params}`);
+    eventSource = stream;
 
-    eventSource.onmessage = (event) => {
-      if (firstMessage) {
-        firstMessage = false;
-      }
-      
+    stream.onmessage = (event) => {
+      if (eventSource !== stream) return;
       if (event.data === '[DONE]') {
         isStreaming = false;
-        eventSource?.close();
+        stream.close();
         return;
       }
 
@@ -217,11 +178,12 @@
       } catch {
         logLines.push(stripAnsi(event.data));
       }
+      if (logLines.length > logLimit) logLines.splice(0, logLines.length - logLimit);
     };
 
-    eventSource.onerror = () => {
-      isStreaming = false;
-      eventSource?.close();
+    stream.onerror = () => {
+      if (eventSource !== stream) return;
+      stopStreaming();
     };
   }
 
@@ -267,23 +229,15 @@
 
   function switchTab(tab: string) {
     activeTab = tab;
-    if (tab === 'logs') {
-      // Manual start only
-    } else if (tab === 'terminal') {
+    if (tab === 'terminal') {
       stopStreaming();
-      if (term) {
-        term.clear();
-        term.writeln('\x1b[36mContainer Terminal - Type commands below\x1b[0m');
-        term.writeln('\x1b[33mNote: each command runs in its own /bin/sh, so pipes and redirects work\x1b[0m');
-        term.writeln('\x1b[33mbut nothing persists between commands — cd and exported variables are lost.\x1b[0m');
-        term.writeln('');
-        warnedNoShell = false;
-      }
+      warnedNoShell = false;
     }
   }
 
   async function executeCommand() {
-    if (!commandInput.trim() || isExecuting) return;
+    if (!commandInput.trim() || isExecuting || !term) return;
+    const session = term;
     
     const cmd = commandInput.trim();
     commandHistory = [...commandHistory, cmd];
@@ -303,6 +257,7 @@
       });
 
       const result = await response.json();
+      if (session !== term) return;
 
       if (!response.ok) {
         if (term) {
@@ -333,7 +288,7 @@
         }
       }
     } catch (err: any) {
-      if (term) {
+      if (session === term && term) {
         term.writeln(`\x1b[31mError: ${err.message}\x1b[0m`);
       }
     } finally {
@@ -376,13 +331,13 @@
   }
 </script>
 
-<div class="terminal-container" bind:this={containerRef}>
+<div class="terminal-container">
   <div class="terminal-header">
     <div class="term-tabs">
-      <button class:active={activeTab === 'logs'} onclick={() => switchTab('logs')}>
+      <button class={{ active: activeTab === 'logs' }} onclick={() => switchTab('logs')}>
         Logs {#if isStreaming}<span class="streaming-indicator"></span>{/if}
       </button>
-      <button class:active={activeTab === 'terminal'} onclick={() => switchTab('terminal')}>Terminal</button>
+      <button class={{ active: activeTab === 'terminal' }} onclick={() => switchTab('terminal')}>Terminal</button>
     </div>
     {#if activeTab === 'logs'}
       <div class="header-actions">
@@ -422,7 +377,7 @@
             <option value="500">500</option>
             <option value="1000">1000</option>
             <option value="5000">5000</option>
-            <option value="all">All</option>
+            <option value={String(logLimit)}>10,000</option>
           </select>
         </div>
       </div>
@@ -489,13 +444,9 @@
         <table class="log-table">
           <tbody>
             {#each displayLines as line, i (i)}
-              {@const isMatch = searchQuery.trim() ? line.raw.toLowerCase().includes(searchQuery.toLowerCase()) : false}
+              {const isMatch = $derived(searchQuery.trim() ? line.raw.toLowerCase().includes(searchQuery.toLowerCase()) : false)}
               <tr
-                class="log-line"
-                class:level-error={line.level === 'error'}
-                class:level-warn={line.level === 'warn'}
-                class:level-info={line.level === 'info'}
-                class:search-match={isMatch}
+                class={['log-line', { 'level-error': line.level === 'error', 'level-warn': line.level === 'warn', 'level-info': line.level === 'info', 'search-match': isMatch }]}
               >
                 <td class="line-number">{i + 1}</td>
                 {#if showTimestamps && line.timestamp}
@@ -527,6 +478,7 @@
     </div>
   {:else}
     <!-- Terminal tab: xterm.js -->
+    {#if terminalError}<p role="alert">{terminalError}</p>{/if}
     <div class="terminal-wrapper" bind:this={terminalElement}></div>
     <div class="command-input-wrapper">
       <span class="prompt">$</span>
@@ -536,7 +488,7 @@
         bind:value={commandInput}
         onkeydown={handleKeydown}
         placeholder="Type a command and press Enter..."
-        disabled={isExecuting}
+        disabled={isExecuting || !terminalReady}
       />
       {#if isExecuting}
         <span class="executing">Running...</span>

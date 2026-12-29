@@ -185,8 +185,8 @@
       {#if unreachable}<p class="empty-hint">{unreachable}</p>{/if}
 
       {#each mountable as c (c.name)}
-        {@const match = matchFor(c)}
-        {@const used = inManifest(c)}
+        {const match = $derived(matchFor(c))}
+        {const used = $derived(inManifest(c))}
         <div class="candidate">
           <div class="candidate-head">
             <code class="vol-name">{c.name}</code>

@@ -243,7 +243,7 @@ export async function getHostStats(config: SSHConnectionConfig): Promise<HostSta
       result.memTotal = mem.memTotal;
       result.memAvailable = mem.memAvailable;
       result.memFree = mem.memFree;
-      if (mem.memTotal && mem.memAvailable) {
+      if (mem.memTotal && mem.memAvailable != null) {
         result.memUsed = mem.memTotal - mem.memAvailable;
         result.memPercent = Math.round((result.memUsed / mem.memTotal) * 10000) / 100;
       }

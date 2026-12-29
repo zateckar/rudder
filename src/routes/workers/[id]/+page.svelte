@@ -365,12 +365,19 @@
     if (eventPage > 0) { eventPage--; applySyslogFilter(); }
   }
 
+  let metricsError = $state('');
   async function loadMetrics() {
+    if (metricsLoading) return;
+    metricsError = '';
     metricsLoading = true;
     try {
       const res = await fetch(`/api/workers/${workerId}/metrics?hours=${metricsPeriod}`);
+      if (!res.ok) throw new Error(`Could not load metrics (HTTP ${res.status})`);
       metricsClient = await res.json();
-    } catch { metricsClient = []; }
+    } catch (e) {
+      metricsError = e instanceof Error ? e.message : 'Could not load metrics';
+      metricsClient = [];
+    }
     finally { metricsLoading = false; }
   }
 
@@ -753,12 +760,7 @@
 
   function switchTab(tab: typeof activeTab) {
     // Destroy terminal when leaving its tab so it can be recreated fresh on return
-    if (activeTab === 'terminal' && tab !== 'terminal' && termInstance) {
-      termInstance.dispose();
-      termInstance = null;
-      termFit = null;
-      terminalReady = false;
-    }
+    if (activeTab === 'terminal' && tab !== 'terminal') disposeTerminal();
     activeTab = tab;
     if (tab === 'overview' && !systemInfo && !loadingInfo) loadSystemInfo();
     if (tab === 'events' && !eventsLoading) loadEvents();
@@ -1074,8 +1076,24 @@
   let termHistory: string[] = [];
   let termHistIdx = -1;
 
+  let terminalGeneration = 0;
+  const fitTerminal = () => termFit?.fit();
+  function disposeTerminal() {
+    terminalGeneration++;
+    if (typeof window !== 'undefined') window.removeEventListener('resize', fitTerminal);
+    termInstance?.dispose();
+    termInstance = null;
+    termFit = null;
+    termCmd = '';
+    termHistIdx = -1;
+    terminalReady = false;
+    termConnecting = false;
+  }
+  onDestroy(disposeTerminal);
+
   async function initTerminal() {
-    if (termInstance) return;
+    if (termInstance || termConnecting) return;
+    const generation = ++terminalGeneration;
     termConnecting = true;
     termError = '';
     try {
@@ -1085,6 +1103,7 @@
       ]);
       await import('@xterm/xterm/css/xterm.css');
 
+      if (generation !== terminalGeneration) return;
       const Terminal = xtermMod.default?.Terminal || xtermMod.Terminal;
       const FitAddon = fitMod.default?.FitAddon || fitMod.FitAddon;
 
@@ -1104,7 +1123,7 @@
       termConnecting = false;
       terminalReady = true;
       await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
-      if (!termEl) return; // tab switched away during async load
+      if (generation !== terminalGeneration || !termEl) return;
       termInstance.open(termEl);
       termFit.fit();
 
@@ -1152,8 +1171,10 @@
         }
       });
 
-      window.addEventListener('resize', () => termFit?.fit());
+      window.addEventListener('resize', fitTerminal);
     } catch (e: any) {
+      if (generation !== terminalGeneration) return;
+      disposeTerminal();
       termError = e.message || 'Terminal init failed';
       termConnecting = false;
     }
@@ -1169,6 +1190,7 @@
   }
 
   async function runTermCmd() {
+    const generation = terminalGeneration;
     const cmd = termCmd.trim();
     termInstance.write('\r\n');
     termCmd = '';
@@ -1191,6 +1213,7 @@
         body: JSON.stringify({ command: cmd, sshPrivateKey: terminalSshKey }),
       });
       const body = await res.json();
+      if (generation !== terminalGeneration) return;
       if (body.error) {
         termInstance.write(`\x1b[31m${body.error}\x1b[0m\r\n`);
       } else {
@@ -1198,6 +1221,7 @@
         if (body.stderr) termInstance.write(`\x1b[31m${body.stderr.replace(/\n/g, '\r\n')}\x1b[0m`);
       }
     } catch (e: any) {
+      if (generation !== terminalGeneration) return;
       termInstance.write(`\x1b[31mError: ${e.message}\x1b[0m\r\n`);
     }
     showPrompt();
@@ -1299,22 +1323,12 @@
     if (pings.length === 0) return '';
 
     const BUCKETS = 48; // 30-min buckets for 24h
-    const now = Date.now();
-    const windowStart = now - 24 * 3600 * 1000;
-    const span = 24 * 3600 * 1000; // fixed 24-hour window
-
-    // Assign each ping to a bucket
-    const buckets: Array<{ online: number; offline: number; total: number }> = [];
-    for (let i = 0; i < BUCKETS; i++) buckets.push({ online: 0, offline: 0, total: 0 });
-
+    const buckets = Array.from({ length: BUCKETS }, () => ({ online: 0, offline: 0, total: 0 }));
     for (const p of pings) {
-      const ts = new Date(p.pingedAt).getTime();
-      const idx = Math.floor((ts - windowStart) / (span / BUCKETS));
-      if (idx >= 0 && idx < BUCKETS) {
-        if (p.status === 'online') buckets[idx].online++;
-        else buckets[idx].offline++;
-        buckets[idx].total++;
-      }
+      const bucket = buckets[Math.min(BUCKETS - 1, p.bucket)];
+      bucket.online += p.online;
+      bucket.offline += p.total - p.online;
+      bucket.total += p.total;
     }
 
     const gap = 2;
@@ -1461,17 +1475,17 @@
     <div class="metrics-strip">
       <div class="metric-card">
         <div class="metric-label">CPU</div>
-        {@html sparkline(data.metrics.map(m => m.cpuPercent), 200, 40, '#58a6ff')}
+        {@html sparkline(data.metrics.map(m => m.cpuPercent).reverse(), 200, 40, '#58a6ff')}
         <div class="metric-value">{data.metrics[0]?.cpuPercent?.toFixed(1) ?? '—'}%</div>
       </div>
       <div class="metric-card">
         <div class="metric-label">Memory</div>
-        {@html sparkline(data.metrics.map(m => m.memPercent), 200, 40, '#3fb950')}
+        {@html sparkline(data.metrics.map(m => m.memPercent).reverse(), 200, 40, '#3fb950')}
         <div class="metric-value">{data.metrics[0]?.memPercent?.toFixed(1) ?? '—'}%</div>
       </div>
       <div class="metric-card">
         <div class="metric-label">Running</div>
-        {@html sparkline(data.metrics.map(m => m.containersRunning), 200, 40, '#38bdf8')}
+        {@html sparkline(data.metrics.map(m => m.containersRunning).reverse(), 200, 40, '#38bdf8')}
         <div class="metric-value">{data.metrics[0]?.containersRunning ?? '—'}</div>
       </div>
     </div>
@@ -1479,17 +1493,17 @@
 
   <!-- Tabs -->
   <div class="tabs">
-    <button class:active={activeTab === 'overview'} onclick={() => switchTab('overview')} title="Worker overview and system info">Overview</button>
-    <button class:active={activeTab === 'metrics'} onclick={() => switchTab('metrics')} title="CPU, memory, disk metrics">Metrics</button>
-    <button class:active={activeTab === 'events'} onclick={() => switchTab('events')} title="Podman and syslog events">Events</button>
-    <button class:active={activeTab === 'containers'} onclick={() => activeTab = 'containers'} title="Containers on this worker">Containers ({data.containers.length})</button>
-    <button class:active={activeTab === 'images'} onclick={() => switchTab('images')} title="Images on this worker">Images</button>
-    <button class:active={activeTab === 'networks'} onclick={() => switchTab('networks')} title="Networks on this worker">Networks</button>
-    <button class:active={activeTab === 'traefik'} onclick={() => switchTab('traefik')} title="Traefik reverse proxy">Traefik</button>
-    <button class:active={activeTab === 'crowdsec'} onclick={() => switchTab('crowdsec')} title="CrowdSec WAF and IPS">CrowdSec</button>
-    <button class:active={activeTab === 'network-access'} onclick={() => switchTab('network-access')}>Network access</button>
-    <button class:active={activeTab === 'terminal'} onclick={() => switchTab('terminal')} title="Interactive host terminal">Terminal</button>
-    <button class:active={activeTab === 'settings'} onclick={() => switchTab('settings')} title="Worker settings and OIDC">Settings</button>
+    <button class={{ active: activeTab === 'overview' }} onclick={() => switchTab('overview')} title="Worker overview and system info">Overview</button>
+    <button class={{ active: activeTab === 'metrics' }} onclick={() => switchTab('metrics')} title="CPU, memory, disk metrics">Metrics</button>
+    <button class={{ active: activeTab === 'events' }} onclick={() => switchTab('events')} title="Podman and syslog events">Events</button>
+    <button class={{ active: activeTab === 'containers' }} onclick={() => activeTab = 'containers'} title="Containers on this worker">Containers ({data.containers.length})</button>
+    <button class={{ active: activeTab === 'images' }} onclick={() => switchTab('images')} title="Images on this worker">Images</button>
+    <button class={{ active: activeTab === 'networks' }} onclick={() => switchTab('networks')} title="Networks on this worker">Networks</button>
+    <button class={{ active: activeTab === 'traefik' }} onclick={() => switchTab('traefik')} title="Traefik reverse proxy">Traefik</button>
+    <button class={{ active: activeTab === 'crowdsec' }} onclick={() => switchTab('crowdsec')} title="CrowdSec WAF and IPS">CrowdSec</button>
+    <button class={{ active: activeTab === 'network-access' }} onclick={() => switchTab('network-access')}>Network access</button>
+    <button class={{ active: activeTab === 'terminal' }} onclick={() => switchTab('terminal')} title="Interactive host terminal">Terminal</button>
+    <button class={{ active: activeTab === 'settings' }} onclick={() => switchTab('settings')} title="Worker settings and OIDC">Settings</button>
   </div>
 
   <!-- Overview tab -->
@@ -1649,7 +1663,7 @@
 
   <!-- Metrics tab -->
   {:else if activeTab === 'metrics'}
-    {@const m = (metricsClient && metricsClient.length > 0 ? metricsClient : data.metrics) || []}
+    {const m = $derived(metricsClient ?? data.metrics)}
     {#if metricsLoading}
       <div class="section"><p class="loading">Loading metrics…</p></div>
     {:else}
@@ -1659,13 +1673,15 @@
             <h3>Metrics</h3>
             <div class="period-selector">
               {#each [{v:'1',l:'1h'},{v:'6',l:'6h'},{v:'12',l:'12h'},{v:'24',l:'24h'},{v:'72',l:'3d'},{v:'168',l:'7d'},{v:'720',l:'30d'}] as p}
-                <button class="period-btn" class:active={metricsPeriod === p.v} onclick={() => { metricsPeriod = p.v; loadMetrics(); }}>{p.l}</button>
+                <button class={['period-btn', { active: metricsPeriod === p.v }]} onclick={() => { metricsPeriod = p.v; loadMetrics(); }}>{p.l}</button>
               {/each}
             </div>
             <button class="btn-tiny" onclick={loadMetrics} title="Refresh metrics">Refresh</button>
           </div>
         </div>
-      {#if m.length === 0}
+      {#if metricsError}
+        <p role="alert">{metricsError}</p>
+      {:else if m.length === 0}
         <p class="empty">No metrics collected yet. Use "Collect Now" or wait for the background scheduler.</p>
       {:else}
         <div class="section">
@@ -2484,7 +2500,7 @@
       </div>
 
       <div class="routing-modes">
-        <div class="routing-mode" class:is-active={routingMode === 'labels'}>
+        <div class={['routing-mode', { 'is-active': routingMode === 'labels' }]}>
           <h4>Container labels {#if routingMode === 'labels'}<span class="routing-badge">current</span>{/if}</h4>
           <p>
             Routes are stamped into each container as <code class="mono-inline">traefik.*</code> labels when it is
@@ -2492,7 +2508,7 @@
             OIDC needs the manual <strong>Apply to Traefik</strong> push below.
           </p>
         </div>
-        <div class="routing-mode" class:is-active={routingMode === 'http'}>
+        <div class={['routing-mode', { 'is-active': routingMode === 'http' }]}>
           <h4>Control plane {#if routingMode === 'http'}<span class="routing-badge">current</span>{/if}</h4>
           <p>
             The worker fetches its routes from Rudder every 10 seconds and writes them to
@@ -2501,8 +2517,7 @@
             outage still comes back serving.
           </p>
           {#if routingMode === 'http'}
-            <p class="routing-status"
-               class:is-stale={fetchFailing || !configFetchedAt || Date.now() - new Date(configFetchedAt).getTime() > 60000}>
+            <p class={['routing-status', { 'is-stale': fetchFailing || !configFetchedAt || Date.now() - new Date(configFetchedAt).getTime() > 60000 }]}>
               {#if fetchFailing}
                 {#if fetchStatus === 0}
                   Fetch failing — the worker cannot reach the control plane{fetchAttemptAt ? ` (last tried ${new Date(fetchAttemptAt).toLocaleString()})` : ''}.
@@ -2546,7 +2561,7 @@
       </p>
 
       {#if routingMsg}
-        <p class="settings-msg" class:is-error={routingMsg.startsWith('Error')}>{routingMsg}</p>
+        <p class={['settings-msg', { 'is-error': routingMsg.startsWith('Error') }]}>{routingMsg}</p>
       {/if}
 
       <div class="subsection">
@@ -2586,7 +2601,7 @@
         </div>
 
         {#if basicMsg}
-          <p class="settings-msg" class:is-error={basicMsg.startsWith('Error')}>{basicMsg}</p>
+          <p class={['settings-msg', { 'is-error': basicMsg.startsWith('Error') }]}>{basicMsg}</p>
         {/if}
       </div>
     </div>
@@ -2731,10 +2746,10 @@
         </div>
 
         {#if oidcSaveMsg}
-          <p class="settings-msg" class:is-error={oidcSaveMsg.startsWith('Error')}>{oidcSaveMsg}</p>
+          <p class={['settings-msg', { 'is-error': oidcSaveMsg.startsWith('Error') }]}>{oidcSaveMsg}</p>
         {/if}
         {#if oidcApplyMsg}
-          <p class="settings-msg" class:is-error={oidcApplyMsg.startsWith('Error')}>{oidcApplyMsg}</p>
+          <p class={['settings-msg', { 'is-error': oidcApplyMsg.startsWith('Error') }]}>{oidcApplyMsg}</p>
         {/if}
       </div>
     </div>

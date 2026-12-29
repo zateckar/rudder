@@ -1,10 +1,11 @@
 import { json } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
 import { db, safeWorkerColumns } from '#lib/db/index.ts';
-import { workers, applications, containers, volumes, workerMetrics, workerPings } from '#lib/db/schema.ts';
+import { workers, applications, containers, volumes, workerMetrics, workerPings, reconcileReports } from '#lib/db/schema.ts';
 import { eq, count } from 'drizzle-orm';
 import { requireWorker, route } from '#lib/server/auth.ts';
 import { evictPodmanClient } from '#lib/server/podman-client.ts';
+import { parseJsonBody, schemas } from '#lib/server/validation.ts';
 import { forgetWorkerInfo } from '#lib/server/worker-info-cache.ts';
 
 /**
@@ -37,13 +38,7 @@ export const PATCH: RequestHandler = route(async (event) => {
   const workerId = event.params.id!;
   await requireWorker(event, workerId);
 
-  const body = await event.request.json();
-  const allowedFields = ['name', 'hostname', 'sshPort', 'sshUser', 'labels', 'status'] as const;
-  const updates: Record<string, any> = {};
-
-  for (const field of allowedFields) {
-    if (body[field] !== undefined) updates[field] = body[field];
-  }
+  const updates = await parseJsonBody(event.request, schemas.updateWorker);
 
   if (Object.keys(updates).length === 0) {
     return json({ error: 'No valid fields to update' }, { status: 400 });
@@ -51,6 +46,7 @@ export const PATCH: RequestHandler = route(async (event) => {
 
   await db.update(workers).set(updates).where(eq(workers.id, workerId));
 
+  forgetWorkerInfo(workerId);
   const updated = await db.select().from(workers).where(eq(workers.id, workerId)).get();
   return json(updated ? publicWorker(updated) : { error: 'Worker not found' });
 });
@@ -76,11 +72,12 @@ export const DELETE: RequestHandler = route(async (event) => {
     }, { status: 409 });
   }
 
-  // Delete related data that should be cleaned up
-  await db.delete(workerMetrics).where(eq(workerMetrics.workerId, workerId));
-  await db.delete(workerPings).where(eq(workerPings.workerId, workerId));
-
-  await db.delete(workers).where(eq(workers.id, workerId));
+  db.transaction(tx => {
+    tx.delete(reconcileReports).where(eq(reconcileReports.workerId, workerId)).run();
+    tx.delete(workerMetrics).where(eq(workerMetrics.workerId, workerId)).run();
+    tx.delete(workerPings).where(eq(workerPings.workerId, workerId)).run();
+    tx.delete(workers).where(eq(workers.id, workerId)).run();
+  });
 
   // The pooled client keeps TLS sockets open to a machine Rudder no longer
   // manages. Nothing else will ever notice: the cache is keyed on the worker id

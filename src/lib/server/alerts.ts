@@ -47,11 +47,11 @@ export async function evaluateAlerts(): Promise<void> {
   if (rules.length === 0) return;
 
   const intervalMs = await getIntervalMs().catch(() => 60_000);
-  const freshAfter = new Date(Date.now() - STALE_METRIC_INTERVALS * intervalMs);
+  const maxGap = STALE_METRIC_INTERVALS * intervalMs;
 
   for (const rule of rules) {
     try {
-      await evaluateRule(rule, freshAfter);
+      await evaluateRule(rule, maxGap);
     } catch (e) {
       console.error(`[alerts] Error evaluating rule "${rule.name}" (${rule.id}):`, e);
     }
@@ -108,7 +108,7 @@ interface MetricSample {
   label: string;
 }
 
-async function evaluateRule(rule: AlertRule, freshAfter: Date): Promise<void> {
+async function evaluateRule(rule: AlertRule, maxGap: number): Promise<void> {
   // Deduplication: skip if triggered recently
   if (rule.lastTriggeredAt) {
     const lastTriggered = rule.lastTriggeredAt instanceof Date
@@ -121,7 +121,7 @@ async function evaluateRule(rule: AlertRule, freshAfter: Date): Promise<void> {
 
   // Any member of the rule's scope breaching is enough to fire. The notification
   // names the member, so a worker's breach is not hidden behind another's.
-  const breach = await worstBreach(rule, freshAfter);
+  const breach = await worstBreach(rule, maxGap);
   if (!breach) return;
 
   // Threshold exceeded — create alert event
@@ -177,10 +177,9 @@ async function evaluateRule(rule: AlertRule, freshAfter: Date): Promise<void> {
 }
 
 /** The member of the rule's scope breaching the threshold furthest, or null. */
-async function worstBreach(rule: AlertRule, freshAfter: Date): Promise<MetricSample | null> {
+async function worstBreach(rule: AlertRule, maxGap: number): Promise<MetricSample | null> {
   let worst: MetricSample | null = null;
-  for (const sample of await latestSamples(rule, freshAfter)) {
-    if (!checkThreshold(sample.value, rule.operator, rule.threshold)) continue;
+  for (const sample of await latestSamples(rule, maxGap)) {
     if (!worst || isFurtherPast(sample.value, worst.value, rule.operator)) worst = sample;
   }
   return worst;
@@ -205,7 +204,11 @@ function isFurtherPast(value: number, other: number, operator: string): boolean 
  * row hide another member's breach. Application rules also ignored their
  * `resourceId` and read any container at all.
  */
-async function latestSamples(rule: AlertRule, freshAfter: Date): Promise<MetricSample[]> {
+async function latestSamples(rule: AlertRule, maxGap: number): Promise<MetricSample[]> {
+  const now = Date.now();
+  // Include one sample before the duration boundary, even when the latest
+  // reading is itself nearly a full freshness window old.
+  const since = new Date(now - maxGap * 2 - (rule.duration ?? 0) * 1000);
   const workerNames = new Map(
     (await db.select({ id: workers.id, name: workers.name }).from(workers).all())
       .map((worker) => [worker.id, worker.name] as const),
@@ -214,13 +217,13 @@ async function latestSamples(rule: AlertRule, freshAfter: Date): Promise<MetricS
   if (rule.resourceType === 'worker') {
     const rows = await db.select().from(workerMetrics)
       .where(and(
-        gte(workerMetrics.collectedAt, freshAfter),
+        gte(workerMetrics.collectedAt, since),
         rule.resourceId ? eq(workerMetrics.workerId, rule.resourceId) : undefined,
       ))
       .orderBy(desc(workerMetrics.collectedAt))
       .all();
 
-    return latestPerKey(rows, (row) => row.workerId).flatMap((row) => {
+    return sustained(rows, row => row.workerId, row => extractWorkerMetric(row, rule.metric), rule, now, maxGap).flatMap((row) => {
       const value = extractWorkerMetric(row, rule.metric);
       if (value === null) return [];
       return [{ value, label: `worker ${workerNames.get(row.workerId) ?? row.workerId}` }];
@@ -247,12 +250,12 @@ async function latestSamples(rule: AlertRule, freshAfter: Date): Promise<MetricS
     const rows = await db.select().from(containerMetrics)
       .where(and(
         inArray(containerMetrics.containerId, members.map((member) => member.id)),
-        gte(containerMetrics.collectedAt, freshAfter),
+        gte(containerMetrics.collectedAt, since),
       ))
       .orderBy(desc(containerMetrics.collectedAt))
       .all();
 
-    return latestPerKey(rows, (row) => row.containerId).flatMap((row) => {
+    return sustained(rows, row => row.containerId, row => extractContainerMetric(row, rule.metric), rule, now, maxGap).flatMap((row) => {
       const value = extractContainerMetric(row, rule.metric);
       if (value === null) return [];
       const member = memberById.get(row.containerId);
@@ -265,17 +268,35 @@ async function latestSamples(rule: AlertRule, freshAfter: Date): Promise<MetricS
   return [];
 }
 
-/** Keep the first row per key. Callers pass rows newest first, so that is the latest. */
-function latestPerKey<T>(rows: T[], key: (row: T) => string): T[] {
-  const seen = new Set<string>();
-  const latest: T[] = [];
+// Rows arrive newest first. Only the uninterrupted run ending at the latest
+// reading counts. A missing metric, recovery or collection gap ends that run.
+function sustained<T extends { collectedAt: Date }>(
+  rows: T[], key: (row: T) => string, metric: (row: T) => number | null,
+  rule: AlertRule, now: number, maxGap: number,
+): T[] {
+  const runs = new Map<string, { latest: T; previous: number } | null>();
+  const result: T[] = [];
+  const duration = (rule.duration ?? 0) * 1000;
   for (const row of rows) {
-    const k = key(row);
-    if (seen.has(k)) continue;
-    seen.add(k);
-    latest.push(row);
+    const id = key(row);
+    const run = runs.get(id);
+    if (run === null) continue;
+    const time = row.collectedAt.getTime();
+    const value = metric(row);
+    if ((run?.previous ?? now) - time > maxGap || value === null ||
+        !checkThreshold(value, rule.operator, rule.threshold)) {
+      runs.set(id, null);
+      continue;
+    }
+    const latest = run?.latest ?? row;
+    if (latest.collectedAt.getTime() - time >= duration) {
+      result.push(latest);
+      runs.set(id, null);
+    } else {
+      runs.set(id, { latest, previous: time });
+    }
   }
-  return latest;
+  return result;
 }
 
 function extractWorkerMetric(row: typeof workerMetrics.$inferSelect, metric: string): number | null {
@@ -331,11 +352,11 @@ function buildAlertMessage(rule: AlertRule, value: number, label: string): strin
   return `${rule.name}: ${rule.metric} is ${value} (${op} ${rule.threshold}) on ${label}`;
 }
 
-function getSeverity(rule: AlertRule, value: number): 'info' | 'warning' | 'critical' {
-  // Simple heuristic: if value exceeds threshold by > 50%, critical; > 20%, warning; else info
+export function getSeverity(rule: Pick<AlertRule, 'threshold'>, value: number): 'info' | 'warning' | 'critical' {
+  // Severity is distance past the threshold in either direction.
   if (rule.threshold === 0) return 'critical';
-  const ratio = Math.abs(value / rule.threshold);
-  if (ratio >= 1.5) return 'critical';
-  if (ratio >= 1.2) return 'warning';
+  const deviation = Math.abs(value - rule.threshold) / Math.abs(rule.threshold);
+  if (deviation >= 0.5) return 'critical';
+  if (deviation >= 0.2) return 'warning';
   return 'info';
 }

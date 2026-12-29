@@ -66,7 +66,7 @@
   async function deleteUser(userId: string) {
     const ok = await confirmAction({
       title: 'Delete this user?',
-      body: 'This cannot be undone. Their audit log entries remain, attributed to the deleted account.',
+      body: 'This cannot be undone. Accounts referenced by audit history or other records cannot be deleted.',
       confirmLabel: 'Delete user',
       danger: true,
     });

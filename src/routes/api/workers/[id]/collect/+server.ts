@@ -1,4 +1,6 @@
+import { workerMemory } from '#lib/server/worker-memory.ts';
 import { json } from '@sveltejs/kit';
+import { forgetWorkerInfo } from '#lib/server/worker-info-cache.ts';
 import type { RequestHandler } from './$types';
 import { db } from '#lib/db/index.ts';
 import { workers, workerMetrics, workerPings } from '#lib/db/schema.ts';
@@ -49,6 +51,7 @@ export const POST: RequestHandler = route(async (event) => {
     lastSeenAt: pingStatus === 'online' ? now : worker.lastSeenAt,
   }).where(eq(workers.id, workerId));
 
+  forgetWorkerInfo(workerId);
   if (pingStatus !== 'online' || !sysInfo) {
     return json({ success: true, collected: false, status: pingStatus });
   }
@@ -56,10 +59,7 @@ export const POST: RequestHandler = route(async (event) => {
   const host = sysInfo.host || {};
   const store = sysInfo.store || {};
 
-  const memTotal = host.memTotal || null;
-  const memFree = host.memFree || null;
-  const memUsed = memTotal && memFree ? memTotal - memFree : null;
-  const memPercent = memTotal && memUsed ? Math.round((memUsed / memTotal) * 10000) / 100 : null;
+  const { memTotal, memUsed, memPercent } = workerMemory(host);
 
   let diskUsage: number | null = null;
   if (systemDf) {

@@ -189,13 +189,13 @@
 <div class="form-container">
   <form
     method="POST"
-    use:enhance={() => {
+    {@attach enhance(() => {
       loading = true;
       return async ({ update }) => {
         await update();
         loading = false;
       };
-    }}
+    })}
   >
     {#if form?.error}
       <p class="form-error" role="alert">{form.error}</p>
@@ -261,8 +261,8 @@
         <h2>Container Source</h2>
 
         <div class="source-toggle">
-          <button type="button" class="source-btn" class:active={sourceType === 'image'} onclick={() => sourceType = 'image'}>Image</button>
-          <button type="button" class="source-btn" class:active={sourceType === 'git'} onclick={() => sourceType = 'git'}>Git Repository</button>
+          <button type="button" class={['source-btn', { active: sourceType === 'image' }]} onclick={() => sourceType = 'image'}>Image</button>
+          <button type="button" class={['source-btn', { active: sourceType === 'git' }]} onclick={() => sourceType = 'git'}>Git Repository</button>
         </div>
 
         {#if sourceType === 'image'}

@@ -1,3 +1,4 @@
+import { forgetWorkerInfo } from '#lib/server/worker-info-cache.ts';
 import { redirect, fail, error } from '@sveltejs/kit';
 import { db, safeWorkerColumns } from '#lib/db/index.ts';
 import { workers } from '#lib/db/schema.ts';
@@ -26,10 +27,14 @@ export const actions = {
 
     const formData = await request.formData();
 
-    const name = formData.get('name')?.toString();
-    const hostname = formData.get('hostname')?.toString();
-    const sshPort = parseInt(formData.get('sshPort')?.toString() || '22');
-    const sshUser = formData.get('sshUser')?.toString();
+    const name = formData.get('name')?.toString().trim();
+    const hostname = formData.get('hostname')?.toString().trim();
+    const portText = formData.get('sshPort')?.toString().trim() || '22';
+    const sshPort = Number(portText);
+    if (!/^\d+$/.test(portText) || !Number.isInteger(sshPort) || sshPort < 1 || sshPort > 65535) {
+      return fail(400, { error: 'SSH port must be an integer from 1 to 65535.' });
+    }
+    const sshUser = formData.get('sshUser')?.toString().trim();
     const baseDomain = formData.get('baseDomain')?.toString() || '';
     const podmanApiUrl = formData.get('podmanApiUrl')?.toString() || '';
 
@@ -62,6 +67,7 @@ export const actions = {
 
     await db.update(workers).set(updates).where(eq(workers.id, params.id));
 
+    forgetWorkerInfo(params.id);
     throw redirect(303, `/workers/${params.id}`);
   },
 };

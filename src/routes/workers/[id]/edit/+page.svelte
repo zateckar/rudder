@@ -2,7 +2,7 @@
   import PageHeader from '#lib/components/PageHeader.svelte';
   import { enhance } from '$app/forms';
 
-  let { data } = $props();
+  let { data, form } = $props();
   let loading = $state(false);
 
   let worker = $derived(data.worker);
@@ -13,16 +13,17 @@
 <div class="form-container">
   <form
     method="POST"
-    use:enhance={() => {
+    {@attach enhance(() => {
       loading = true;
       return async ({ update }) => {
         await update();
         loading = false;
       };
-    }}
+    })}
   >
     <div class="form-section">
       <h2>Worker Details</h2>
+      {#if form?.error}<p class="alert-error" role="alert">{form.error}</p>{/if}
 
       <div class="form-group">
         <label for="name">Worker Name</label>
@@ -43,7 +44,7 @@
       <div class="form-row">
         <div class="form-group">
           <label for="sshPort">SSH Port</label>
-          <input type="number" id="sshPort" name="sshPort" value={worker.sshPort} required />
+          <input type="number" id="sshPort" name="sshPort" min="1" max="65535" step="1" value={worker.sshPort} required />
         </div>
         <div class="form-group">
           <label for="sshUser">SSH User</label>

@@ -10,7 +10,7 @@ import {
   workerMetrics,
   workers,
 } from '#lib/db/schema.ts';
-import { evaluateAlerts } from './alerts';
+import { evaluateAlerts, getSeverity } from './alerts';
 
 const W1 = 'alerts-test-w1';
 const W2 = 'alerts-test-w2';
@@ -114,6 +114,35 @@ describe('alert evaluation', () => {
     expect(events).toHaveLength(1);
     expect(events[0].value).toBe(95);
     expect(events[0].message).toContain('worker alerts-w2');
+  });
+
+  test('severity reflects shortfalls as well as excesses', () => {
+    expect(getSeverity({ threshold: 100 }, 50)).toBe('critical');
+    expect(getSeverity({ threshold: 100 }, 80)).toBe('warning');
+    expect(getSeverity({ threshold: 100 }, 99)).toBe('info');
+    expect(getSeverity({ threshold: 100 }, 150)).toBe('critical');
+  });
+
+  test('duration requires consecutive breaching readings from the same worker', async () => {
+    const id = 'alerts-test-duration';
+    db.insert(alertRules).values(rule(id, { resourceId: W2, duration: 90 })).run();
+    try {
+      await evaluateAlerts();
+      expect(eventsFor(id)).toHaveLength(0);
+      db.insert(workerMetrics).values([
+        { id: id + '-old', workerId: W2, collectedAt: ago(125 * SECOND), cpuPercent: 90 },
+        { id: id + '-gap', workerId: W2, collectedAt: ago(75 * SECOND), cpuPercent: 10 },
+      ]).run();
+      await evaluateAlerts();
+      expect(eventsFor(id)).toHaveLength(0);
+      db.update(workerMetrics).set({ cpuPercent: 92 }).where(eq(workerMetrics.id, id + '-gap')).run();
+      await evaluateAlerts();
+      expect(eventsFor(id).map(e => e.value)).toEqual([95]);
+    } finally {
+      db.delete(alertEvents).where(eq(alertEvents.ruleId, id)).run();
+      db.delete(alertRules).where(eq(alertRules.id, id)).run();
+      db.delete(workerMetrics).where(inArray(workerMetrics.id, [id + '-old', id + '-gap'])).run();
+    }
   });
 
   test('a stale worker row does not fire a rule', async () => {

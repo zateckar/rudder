@@ -143,8 +143,8 @@
         <h2>Recent Activity</h2>
         <div class="activity-list">
           {#each data.recentActivity as entry (entry.id)}
-            {@const icon = actionIcon(entry.action)}
-            {@const href = resourceHref(entry.resourceType, entry.resourceId)}
+            {const icon = $derived(actionIcon(entry.action))}
+            {const href = $derived(resourceHref(entry.resourceType, entry.resourceId))}
             <div class="activity-item">
               <span class="activity-icon {icon.cls}">{icon.symbol}</span>
               <span class="activity-avatar" title={entry.fullName || entry.username || 'System'}>
@@ -204,7 +204,7 @@
       <h2>Worker Resources</h2>
       <div class="worker-grid">
         {#each data.workerResources as wr}
-          <div class="worker-card" class:saturated={wr.score <= 0 && wr.cpuPercent != null}>
+          <div class={['worker-card', { saturated: wr.score <= 0 && wr.cpuPercent != null }]}>
             <div class="worker-card-header">
               <a href="/workers/{wr.worker.id}" class="worker-card-name">{wr.worker.name}</a>
               {#if wr.score <= 0 && wr.cpuPercent != null}
@@ -219,12 +219,12 @@
               <div class="resource-bars">
                 <div class="resource-bar">
                   <span class="bar-label">CPU</span>
-                  <div class="bar-track"><div class="bar-fill" class:high={wr.cpuPercent > 75} class:critical={wr.cpuPercent > 85} style="width: {Math.min(wr.cpuPercent, 100)}%"></div></div>
+                  <div class="bar-track"><div class={['bar-fill', { high: wr.cpuPercent > 75, critical: wr.cpuPercent > 85 }]} style="width: {Math.min(wr.cpuPercent, 100)}%"></div></div>
                   <span class="bar-value">{wr.cpuPercent.toFixed(0)}%</span>
                 </div>
                 <div class="resource-bar">
                   <span class="bar-label">MEM</span>
-                  <div class="bar-track"><div class="bar-fill" class:high={wr.memPercent != null && wr.memPercent > 75} class:critical={wr.memPercent != null && wr.memPercent > 85} style="width: {Math.min(wr.memPercent ?? 0, 100)}%"></div></div>
+                  <div class="bar-track"><div class={['bar-fill', { high: wr.memPercent != null && wr.memPercent > 75, critical: wr.memPercent != null && wr.memPercent > 85 }]} style="width: {Math.min(wr.memPercent ?? 0, 100)}%"></div></div>
                   <span class="bar-value">{wr.memPercent?.toFixed(0) ?? '—'}%</span>
                 </div>
               </div>

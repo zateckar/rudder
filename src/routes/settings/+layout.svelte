@@ -26,7 +26,7 @@
 
 <nav class="tabs">
   {#each TABS as tab (tab.href)}
-    <a href="{tab.href}{search}" class:active={tab.href === pathname}>{tab.label}</a>
+    <a href="{tab.href}{search}" class={{ active: tab.href === pathname }}>{tab.label}</a>
   {/each}
 </nav>
 

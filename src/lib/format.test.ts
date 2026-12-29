@@ -25,6 +25,8 @@ describe('formatBytes', () => {
     expect(formatBytes(null)).toBe('—');
     expect(formatBytes(undefined)).toBe('—');
     expect(formatBytes(NaN)).toBe('—');
+    expect(formatBytes(Infinity)).toBe('—');
+    expect(formatBytes(0.5, { decimals: 1 })).toBe('0.5 B');
     expect(formatBytes(null, { empty: 'n/a' })).toBe('n/a');
     expect(formatBytes(0)).toBe('0 B');
   });

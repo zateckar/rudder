@@ -20,7 +20,9 @@ function insertAuditLogs(count: number, ageDays: number): void {
   const stmt = sqlite.prepare(
     `INSERT INTO audit_logs (id, action, resource_type, created_at) VALUES (?, 'TEST', 'test', ?)`,
   );
-  for (let i = 0; i < count; i++) stmt.run(crypto.randomUUID(), at);
+  sqlite.transaction(() => {
+    for (let i = 0; i < count; i++) stmt.run(crypto.randomUUID(), at);
+  })();
 }
 
 function insertAlertEvents(count: number, ageDays: number): void {

@@ -240,11 +240,22 @@ export const DELETE: RequestHandler = route(async (event) => {
   const problem = await lastAdminError(targetUser, 'delete');
   if (problem) return json({ error: problem }, { status: 409 });
 
-  // Delete related records
-  await db.delete(sessions).where(eq(sessions.userId, targetId));
-  await db.delete(teamMembers).where(eq(teamMembers.userId, targetId));
-  await db.delete(userOidc).where(eq(userOidc.userId, targetId));
-  await db.delete(users).where(eq(users.id, targetId));
+  // A referenced account must retain its memberships and sign-in methods
+  // if deleting the final row would break historical attribution.
+  try {
+    db.transaction(tx => {
+      tx.delete(sessions).where(eq(sessions.userId, targetId)).run();
+      tx.delete(teamMembers).where(eq(teamMembers.userId, targetId)).run();
+      tx.delete(userOidc).where(eq(userOidc.userId, targetId)).run();
+      tx.delete(users).where(eq(users.id, targetId)).run();
+    });
+  } catch (error) {
+    const cause = error instanceof Error ? error.cause : null;
+    if (/FOREIGN KEY constraint failed/i.test(String(cause ?? error))) {
+      return json({ error: 'This account is referenced by other records or audit history. No account data was removed.' }, { status: 409 });
+    }
+    throw error;
+  }
 
   return json({ success: true, message: 'User deleted' });
 });

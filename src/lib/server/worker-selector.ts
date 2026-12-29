@@ -4,8 +4,8 @@
  * Returns null if all workers are over the utilization threshold (>85%).
  */
 import { db, safeWorkerColumns, toSafeWorker, type SafeWorker } from '#lib/db/index.ts';
-import { workers, workerMetrics, workerPings } from '#lib/db/schema.ts';
-import { eq, and, gte, desc } from 'drizzle-orm';
+import { workers, workerMetrics } from '#lib/db/schema.ts';
+import { gte, desc } from 'drizzle-orm';
 
 const UTILIZATION_THRESHOLD = 85; // percent
 const METRICS_WINDOW_MS = 30 * 60 * 1000; // 30 minutes
@@ -60,27 +60,6 @@ async function getLatestMetrics(): Promise<Map<string, typeof workerMetrics.$inf
 }
 
 /**
- * Get the set of worker IDs that are currently online (last ping was successful).
- */
-async function getOnlineWorkerIds(): Promise<Set<string>> {
-  const since = new Date(Date.now() - METRICS_WINDOW_MS);
-  const recentPings = await db
-    .select()
-    .from(workerPings)
-    .where(gte(workerPings.pingedAt, since))
-    .orderBy(desc(workerPings.pingedAt))
-    .all();
-
-  const onlineIds = new Set<string>();
-  for (const p of recentPings) {
-    if (!onlineIds.has(p.workerId) && p.status === 'online') {
-      onlineIds.add(p.workerId);
-    }
-  }
-  return onlineIds;
-}
-
-/**
  * Score a worker's resource availability.
  * Higher score = more resources available.
  * Returns 0 if any resource is over the threshold.
@@ -113,12 +92,11 @@ export async function selectWorker(): Promise<WorkerSelectionResult | null> {
   const eligibleWorkers = allWorkers.filter(w => w.baseDomain);
   if (eligibleWorkers.length === 0) return null;
 
-  const onlineIds = await getOnlineWorkerIds();
   const latestMetrics = await getLatestMetrics();
 
-  // Include workers that are either pinged online recently OR have status='online' (e.g. just provisioned)
+  // Ping writers persist the latest status. Older successes must not override a later outage.
   const resources: WorkerResourceInfo[] = eligibleWorkers
-    .filter(w => onlineIds.has(w.id) || w.status === 'online')
+    .filter(w => w.status === 'online')
     .map(w => {
       const m = latestMetrics.get(w.id);
       return {
@@ -154,7 +132,6 @@ export async function getAllWorkerResources(): Promise<WorkerResourceInfo[]> {
   // Only the safe columns are needed here — nothing on this path reaches a
   // worker, it only describes one — so they are the only ones selected.
   const allWorkers = await db.select(safeWorkerColumns).from(workers).all();
-  const onlineIds = await getOnlineWorkerIds();
   const latestMetrics = await getLatestMetrics();
 
   return allWorkers.map(w => {
@@ -176,11 +153,10 @@ export async function getAllWorkerResources(): Promise<WorkerResourceInfo[]> {
 export async function getAllEligibleWorkers(): Promise<WorkerResourceInfo[]> {
   const allWorkers = await db.select().from(workers).all();
   const eligibleWorkers = allWorkers.filter(w => w.baseDomain);
-  const onlineIds = await getOnlineWorkerIds();
   const latestMetrics = await getLatestMetrics();
 
   return eligibleWorkers
-    .filter(w => onlineIds.has(w.id) || w.status === 'online')
+    .filter(w => w.status === 'online')
     .map(w => {
       const m = latestMetrics.get(w.id);
       return {

@@ -112,7 +112,7 @@
     <h2>My Team Templates</h2>
     <div class="template-list">
       {#each myTemplates as tpl}
-        {@const sourceApp = data.applications.find((a: any) => a.id === tpl.sourceAppId)}
+        {const sourceApp = $derived(data.applications.find((a: any) => a.id === tpl.sourceAppId))}
         <div class="template-row">
           <div class="tpl-main">
             <div class="tpl-identity">
@@ -137,7 +137,7 @@
           <div class="tpl-actions">
             <div class="tpl-management">
               {#if tpl.shared}
-                <form method="POST" action="?/unshare" use:enhance={() => { return async ({ update }) => { await update(); }; }}>
+                <form method="POST" action="?/unshare" {@attach enhance(() => { return async ({ update }) => { await update(); }; })}>
                   <input type="hidden" name="templateId" value={tpl.id} />
                   <button type="submit" class="btn-action" title="Make private">
                     <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M2.5 8.5C2.5 5.46243 4.96243 3 8 3C11.0376 3 13.5 5.46243 13.5 8.5V13.5H2.5V8.5Z" stroke-linecap="round" stroke-linejoin="round"/><path d="M8 10V11" stroke-linecap="round" stroke-linejoin="round"/></svg>
@@ -145,7 +145,7 @@
                   </button>
                 </form>
               {:else}
-                <form method="POST" action="?/share" use:enhance={() => { return async ({ update }) => { await update(); }; }}>
+                <form method="POST" action="?/share" {@attach enhance(() => { return async ({ update }) => { await update(); }; })}>
                   <input type="hidden" name="templateId" value={tpl.id} />
                   <button type="submit" class="btn-action" onclick={confirmShare(tpl.name)} title="Share with all teams">
                     <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M8 3L12 7M8 3L4 7M8 3V13" stroke-linecap="round" stroke-linejoin="round"/></svg>
@@ -155,7 +155,7 @@
               {/if}
               <!-- The confirmation is async, so the submit is always cancelled
                    and re-issued once the operator has answered. -->
-              <form method="POST" action="?/delete" use:enhance={() => { return async ({ update }) => { await update(); }; }}>
+              <form method="POST" action="?/delete" {@attach enhance(() => { return async ({ update }) => { await update(); }; })}>
                 <input type="hidden" name="templateId" value={tpl.id} />
                 <!-- Icon-only, so it needs a name a screen reader can read;
                      `title` is a tooltip, not an accessible label. -->
@@ -226,7 +226,7 @@
       <form
         method="POST"
         action="?/save"
-        use:enhance={() => {
+        {@attach enhance(() => {
           submitting = true;
           actionError = '';
           return async ({ result, update }) => {
@@ -242,7 +242,7 @@
               await update();
             }
           };
-        }}
+        })}
       >
         <div class="form-group">
           <label for="appId">Source Application</label>
@@ -272,7 +272,7 @@
 
 <!-- ── Apply Template modal ─────────────────────────────────────── -->
 <Modal bind:open={showApplyModal} title="Deploy from Template">
-      {@const tpl = data.templates.find((t: any) => t.id === applyTemplateId)}
+      {const tpl = $derived(data.templates.find((t: any) => t.id === applyTemplateId))}
       <p class="modal-subtitle">Template: <strong>{tpl?.name}</strong></p>
       {#if actionError}
         <div class="toast error inline">{actionError}</div>
@@ -280,7 +280,7 @@
       <form
         method="POST"
         action="?/apply"
-        use:enhance={() => {
+        {@attach enhance(() => {
           submitting = true;
           actionError = '';
           return async ({ result, update }) => {
@@ -294,7 +294,7 @@
               await update();
             }
           };
-        }}
+        })}
       >
         <input type="hidden" name="templateId" value={applyTemplateId} />
         <div class="form-group">
@@ -320,7 +320,7 @@
           </select>
         </div>
         {#if applyName && applyWorkerId}
-          {@const w = data.workers.find((w: any) => w.id === applyWorkerId)}
+          {const w = $derived(data.workers.find((w: any) => w.id === applyWorkerId))}
           {#if w?.baseDomain}
             <div class="domain-preview">
               <span class="domain-label">URL:</span>

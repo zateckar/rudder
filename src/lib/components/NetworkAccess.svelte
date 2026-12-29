@@ -122,7 +122,7 @@
           {#if selectedApp}
             {#key selectedApp.id}
               <h5>Administrator rules</h5>
-              {@const appId = selectedApp.id}
+              {const appId = $derived(selectedApp.id)}
               <NetworkPolicyEditor endpoint={`${endpoint}?application=${encodeURIComponent(appId)}`}
                 bind:this={adminEditor}
                 initial={selectedApp.admin} unavailable={status === 'unavailable'}

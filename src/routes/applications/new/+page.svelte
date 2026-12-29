@@ -12,7 +12,7 @@
   import { DEFAULT_IMAGE_UPDATE_INTERVAL_MINUTES } from '#lib/image-update-settings.ts';
   import type { EnvVar, PortMapping, VolumeMount } from '#lib/components/form/types.ts';
 
-  let { data } = $props();
+  let { data, form } = $props();
   let loading = $state(false);
   let appType = $state('single');
   let manifestContent = $state('');
@@ -296,17 +296,18 @@ stringData:
 <div class="form-container">
   <form
     method="POST"
-    use:enhance={() => {
+    {@attach enhance(() => {
       loading = true;
       return async ({ update }) => {
         await update();
         loading = false;
       };
-    }}
+    })}
   >
     <!-- ── Basic details ─────────────────────────────────────── -->
     <div class="form-section">
       <h2>Application Details</h2>
+      {#if form?.error}<p class="alert-error" role="alert">{form.error}</p>{/if}
 
       <div class="form-row">
         <div class="form-group">
@@ -385,8 +386,8 @@ stringData:
         <h2>Container Source</h2>
 
         <div class="source-toggle">
-          <button type="button" class="source-btn" class:active={sourceType === 'image'} onclick={() => sourceType = 'image'}>Image</button>
-          <button type="button" class="source-btn" class:active={sourceType === 'git'} onclick={() => sourceType = 'git'}>Git Repository</button>
+          <button type="button" class={['source-btn', { active: sourceType === 'image' }]} onclick={() => sourceType = 'image'}>Image</button>
+          <button type="button" class={['source-btn', { active: sourceType === 'git' }]} onclick={() => sourceType = 'git'}>Git Repository</button>
         </div>
 
         {#if sourceType === 'image'}

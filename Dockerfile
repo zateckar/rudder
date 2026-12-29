@@ -3,7 +3,7 @@
 # proposes new digests and versions, so the pins do not quietly go stale.
 #
 # Worker architecture is independent of the control-plane image architecture.
-FROM --platform=$BUILDPLATFORM golang:1.27.5-alpine@sha256:116c17d8c68fa18fe4d06e6701246279c4640780f2b45d91282fa33b3bc8e3b1 AS worker-build
+FROM --platform=$BUILDPLATFORM golang:1.27.5-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa AS worker-build
 WORKDIR /worker
 COPY worker/ ./
 RUN set -eu; \
@@ -17,7 +17,7 @@ RUN set -eu; \
     done
 
 # ── Build stage ──────────────────────────────────────────────────────────────
-FROM oven/bun:1.4.5-alpine@sha256:da816670775f4c2b4e990b6b1847cf5540dcdc721a42033dd331ce7a88ba6a3b AS builder
+FROM oven/bun:1.5.0-alpine@sha256:7e147893b5d516a55e86dddb9e2613c9ff255533f43d88ae870f5fc86e897645 AS builder
 
 WORKDIR /app
 
@@ -37,7 +37,7 @@ RUN bun run build
 RUN bun install --production --frozen-lockfile
 
 # ── Production stage ────────────────────────────────────────────────────────
-FROM oven/bun:1.4.5-alpine@sha256:da816670775f4c2b4e990b6b1847cf5540dcdc721a42033dd331ce7a88ba6a3b AS production
+FROM oven/bun:1.5.0-alpine@sha256:7e147893b5d516a55e86dddb9e2613c9ff255533f43d88ae870f5fc86e897645 AS production
 
 WORKDIR /app
 

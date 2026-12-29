@@ -35,7 +35,7 @@ export const POST: RequestHandler = route(async (event) => {
     hostname,
     sshPort,
     sshUser,
-    podmanApiUrl: `ssh://${hostname}:${sshPort}`,
+    podmanApiUrl: baseDomain ? `https://podman-api.${baseDomain}` : `https://${hostname}`,
     status: 'provisioning',
     createdAt: new Date(),
     baseDomain,

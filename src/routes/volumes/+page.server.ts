@@ -41,7 +41,7 @@ export const load: PageServerLoad = async (event) => {
   // Get teams and workers for the form
   const allTeams = currentUser.role === 'admin'
     ? await db.select().from(teams).all()
-    : await db.select().from(teams).where(eq(teams.id, teamIds[0] || '')).all();
+    : teamIds.length ? await db.select().from(teams).where(inArray(teams.id, teamIds)).all() : [];
   
   const allWorkers = await db.select(safeWorkerColumns).from(workers).all();
 
@@ -174,7 +174,7 @@ async function withActualSizes<T extends { id: string; name: string }>(
     let bytes: number | null = null;
     for (const ref of refs) {
       const size = fleet.workers.get(ref.workerId)?.snapshot?.usage?.get(ref.podmanName);
-      if (size === undefined) continue;
+      if (size === undefined) { bytes = null; break; }
       bytes = (bytes ?? 0) + size;
     }
     return {

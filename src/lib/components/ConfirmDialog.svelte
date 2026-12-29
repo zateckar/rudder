@@ -49,8 +49,7 @@
         Cancel
       </button>
       <button
-        class="btn-confirm"
-        class:danger={pending.danger}
+        class={['btn-confirm', { danger: pending.danger }]}
         bind:this={confirmButton}
         onclick={() => settleDialog(true)}
       >

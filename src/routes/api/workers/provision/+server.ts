@@ -1,3 +1,4 @@
+import { forgetWorkerInfo } from '#lib/server/worker-info-cache.ts';
 import { json } from '@sveltejs/kit';
 import { db } from '#lib/db/index.ts';
 import { workers } from '#lib/db/schema.ts';
@@ -420,6 +421,7 @@ export const POST: RequestHandler = route(async (event) => {
             provisionedAt: new Date(),
             lastSeenAt: new Date(),
           }).where(eq(workers.id, workerId));
+          forgetWorkerInfo(workerId);
 
           // A failed routing fetch is reported, not buried in the log tail.
           //

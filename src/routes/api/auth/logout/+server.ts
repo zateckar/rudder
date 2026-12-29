@@ -1,7 +1,7 @@
-import { json } from '@sveltejs/kit';
+import { json, redirect, type RequestHandler } from '@sveltejs/kit';
 import { getSessionIdFromCookies, destroySession, deleteSessionCookie } from '#lib/auth/index.ts';
 
-export const POST = async ({ cookies }: { cookies: any }) => {
+export const POST: RequestHandler = async ({ cookies, request }) => {
   const sessionId = getSessionIdFromCookies(cookies);
   
   if (sessionId) {
@@ -9,5 +9,6 @@ export const POST = async ({ cookies }: { cookies: any }) => {
     deleteSessionCookie(cookies);
   }
   
+  if (request.headers.get('accept')?.includes('text/html')) throw redirect(303, '/login');
   return json({ success: true, redirect: '/login' });
 };

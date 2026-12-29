@@ -234,10 +234,10 @@
   <p class="empty">Nothing has been matched by the firewall.</p>
 {:else}
   {#each sources as group}
-    {@const ban = banFor(group.sourceIp)}
-    {@const pickable = selectableRules(group)}
-    {@const picked = chosen(group)}
-    <div class="source" class:is-banned={ban}>
+    {const ban = $derived(banFor(group.sourceIp))}
+    {const pickable = $derived(selectableRules(group))}
+    {const picked = $derived(chosen(group))}
+    <div class={['source', { 'is-banned': ban }]}>
       <div class="source-head">
         <span class="mono addr">{group.sourceIp}</span>
         {#if group.country || group.asName}
@@ -319,9 +319,9 @@
         </thead>
         <tbody>
           {#each group.rules as rule}
-            {@const note = metaRuleNote(rule.id)}
-            {@const scope = disabledScope(rule, group.sourceIp)}
-            <tr class:is-meta={note} class:is-off={scope}>
+            {const note = $derived(metaRuleNote(rule.id))}
+            {const scope = $derived(disabledScope(rule, group.sourceIp))}
+            <tr class={{ 'is-meta': note, 'is-off': scope }}>
               {#if pickable.length > 0}
                 <td class="pick">
                   {#if selectable(rule, group.sourceIp)}
@@ -376,8 +376,8 @@
             {picked.length} rule{picked.length === 1 ? '' : 's'} selected
           </span>
           {#each bulkGroups(group) as { target, rules }}
-            {@const label = host ? '' : `${target.split('.')[0]}: `}
-            {@const ids = rules.map((r) => String(r.id))}
+            {const label = $derived(host ? '' : `${target.split('.')[0]}: `)}
+            {const ids = $derived(rules.map((r) => String(r.id)))}
             <button
               class="btn-disable"
               disabled={busyBulk === `${target}|`}

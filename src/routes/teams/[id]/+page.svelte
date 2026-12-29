@@ -308,8 +308,7 @@
               </div>
               <div class="progress-bar">
                 <div
-                  class="progress-fill"
-                  class:over={usage.applications > quota.maxApplications}
+                  class={['progress-fill', { over: usage.applications > quota.maxApplications }]}
                   style="width: {quotaPercent(usage.applications, quota.maxApplications)}%"
                 ></div>
               </div>
@@ -323,8 +322,7 @@
               </div>
               <div class="progress-bar">
                 <div
-                  class="progress-fill"
-                  class:over={usage.containers > quota.maxContainers}
+                  class={['progress-fill', { over: usage.containers > quota.maxContainers }]}
                   style="width: {quotaPercent(usage.containers, quota.maxContainers)}%"
                 ></div>
               </div>
@@ -403,7 +401,7 @@
         {#if apiKeysList.length > 0}
           <div class="api-keys-list">
             {#each apiKeysList as key}
-              <div class="api-key-row" class:expired={isExpired(key)}>
+              <div class={['api-key-row', { expired: isExpired(key) }]}>
                 <div class="api-key-info">
                   <span class="api-key-name">{key.name || 'Unnamed'}</span>
                   <span class="api-key-meta">

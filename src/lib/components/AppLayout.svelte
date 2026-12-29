@@ -1,5 +1,4 @@
 <script lang="ts">
-  import { enhance } from '$app/forms';
   import { goto } from '$app/navigation';
   import { page } from '$app/state';
   import { browser } from '$app/env';
@@ -93,46 +92,46 @@
 
     <nav>
       <div class="nav-label">Overview</div>
-      <a href="/dashboard?team={selectedTeam}" class:active={isActive('/dashboard')}>
+      <a href="/dashboard?team={selectedTeam}" class={{ active: isActive('/dashboard') }}>
         <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><rect x="1" y="1" width="6" height="6" rx="1" stroke="currentColor" stroke-width="1.5"/><rect x="9" y="1" width="6" height="6" rx="1" stroke="currentColor" stroke-width="1.5"/><rect x="1" y="9" width="6" height="6" rx="1" stroke="currentColor" stroke-width="1.5"/><rect x="9" y="9" width="6" height="6" rx="1" stroke="currentColor" stroke-width="1.5"/></svg>
         Dashboard
       </a>
-      <a href="/applications?team={selectedTeam}" class:active={isActive('/applications')}>
+      <a href="/applications?team={selectedTeam}" class={{ active: isActive('/applications') }}>
         <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M2 5l6-3 6 3v6l-6 3-6-3V5z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M2 5l6 3m0 0l6-3M8 8v6" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>
         Applications
       </a>
-      <a href="/templates?team={selectedTeam}" class:active={isActive('/templates')}>
+      <a href="/templates?team={selectedTeam}" class={{ active: isActive('/templates') }}>
         <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><rect x="2" y="2" width="12" height="12" rx="2" stroke="currentColor" stroke-width="1.5"/><path d="M5 6h6M5 8h4M5 10h5" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg>
         Templates
       </a>
-      <a href="/teams?team={selectedTeam}" class:active={isActive('/teams')}>
+      <a href="/teams?team={selectedTeam}" class={{ active: isActive('/teams') }}>
         <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><circle cx="6" cy="5" r="2.5" stroke="currentColor" stroke-width="1.5"/><circle cx="11" cy="5" r="2" stroke="currentColor" stroke-width="1.3"/><path d="M1 13c0-2.5 2.2-4 5-4s5 1.5 5 4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><path d="M11 9c1.8 0 3.5 1 3.5 3" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
         Teams
       </a>
-      <a href="/volumes?team={selectedTeam}" class:active={isActive('/volumes')}>
+      <a href="/volumes?team={selectedTeam}" class={{ active: isActive('/volumes') }}>
         <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><ellipse cx="8" cy="4" rx="6" ry="2" stroke="currentColor" stroke-width="1.5"/><path d="M2 4v3c0 1.1 2.7 2 6 2s6-.9 6-2V4" stroke="currentColor" stroke-width="1.5"/><path d="M2 7v3c0 1.1 2.7 2 6 2s6-.9 6-2V7" stroke="currentColor" stroke-width="1.5"/></svg>
         Volumes
       </a>
-      <a href="/secrets?team={selectedTeam}" class:active={isActive('/secrets')}>
+      <a href="/secrets?team={selectedTeam}" class={{ active: isActive('/secrets') }}>
         <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><rect x="3" y="6" width="10" height="7" rx="1.5" stroke="currentColor" stroke-width="1.5"/><path d="M5 6V4a3 3 0 016 0v2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><circle cx="8" cy="10" r="1" fill="currentColor"/></svg>
         Secrets
       </a>
 
       {#if isAdmin}
         <div class="nav-label">Admin</div>
-        <a href="/workers?team={selectedTeam}" class:active={isActive('/workers')}>
+        <a href="/workers?team={selectedTeam}" class={{ active: isActive('/workers') }}>
           <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><rect x="2" y="3" width="12" height="10" rx="1.5" stroke="currentColor" stroke-width="1.5"/><path d="M5 7h6M5 9h3" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/><circle cx="12" cy="5" r="1" fill="currentColor"/></svg>
           Workers
         </a>
-        <a href="/users?team={selectedTeam}" class:active={isActive('/users')}>
+        <a href="/users?team={selectedTeam}" class={{ active: isActive('/users') }}>
           <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><circle cx="8" cy="5" r="2.75" stroke="currentColor" stroke-width="1.5"/><path d="M2.5 13.5c0-2.8 2.5-4.5 5.5-4.5s5.5 1.7 5.5 4.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
           Users
         </a>
-        <a href="/audit?team={selectedTeam}" class:active={isActive('/audit')}>
+        <a href="/audit?team={selectedTeam}" class={{ active: isActive('/audit') }}>
           <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M3 4h10M3 7h7M3 10h9M3 13h5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
           Audit Logs
         </a>
-        <a href="/settings?team={selectedTeam}" class:active={isActive('/settings')}>
+        <a href="/settings?team={selectedTeam}" class={{ active: isActive('/settings') }}>
           <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><circle cx="8" cy="8" r="2.25" stroke="currentColor" stroke-width="1.5"/><path d="M8 1.5l1 1.6 1.9-.4.4 1.9 1.6 1-.9 1.7.9 1.7-1.6 1-.4 1.9-1.9-.4-1 1.6-1-1.6-1.9.4-.4-1.9-1.6-1 .9-1.7-.9-1.7 1.6-1 .4-1.9 1.9.4 1-1.6z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/></svg>
           Settings
         </a>
@@ -147,14 +146,7 @@
           <span class="user-role">{user?.role}</span>
         </div>
       </div>
-      <form method="POST" action="/api/auth/logout" use:enhance={() => {
-    return async ({ result, update }) => {
-      await update({ reset: false });
-      if (result.type === 'success' && (result.data as any)?.redirect) {
-        goto((result.data as any).redirect);
-      }
-    };
-  }}>
+      <form method="POST" action="/api/auth/logout">
         <button type="submit" class="logout-btn" title="Sign out">
           <svg width="14" height="14" viewBox="0 0 14 14" fill="none"><path d="M5 2H3a1 1 0 00-1 1v8a1 1 0 001 1h2M9 10l3-3-3-3M12 7H6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
         </button>

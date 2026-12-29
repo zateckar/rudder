@@ -20,7 +20,7 @@
       <p>Container Management Platform</p>
     </div>
 
-    <form method="POST" use:enhance={() => {
+    <form method="POST" {@attach enhance(() => {
       handleSubmit();
       return async ({ result, update }) => {
         loading = false;
@@ -34,7 +34,7 @@
           await update();
         }
       };
-    }}>
+    })}>
       {#if errorMessage || form?.error || data?.error}
         <div class="error">{errorMessage || form?.error || data?.error}</div>
       {/if}

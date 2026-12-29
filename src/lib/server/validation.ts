@@ -1,7 +1,9 @@
 import { z } from 'zod';
+import { maxAlertDurationSeconds } from '#lib/alert-metrics.ts';
 import { MAX_ROUTES_PER_CONTAINER } from './deploy/plan';
+import { normalizeHostPath } from './mounts';
 import { domainFormatError } from './domains';
-import { hostnameFormatError, sshUserFormatError } from './ssh-target';
+import { hostnameFormatError, sshUserFormatError, workerNameFormatError } from './ssh-target';
 
 export function parseBody<T extends z.ZodTypeAny>(
   body: unknown,
@@ -133,6 +135,28 @@ export const schemas = {
     labels: z.record(z.string(), z.string()).optional(),
   }),
 
+  alertRule: z.object({
+    name: z.string().trim().min(1),
+    resourceType: z.enum(['worker', 'container', 'application']),
+    resourceId: z.string().nullish(),
+    metric: z.string().min(1),
+    operator: z.enum(['gt', 'lt', 'gte', 'lte', 'eq']).optional(),
+    threshold: z.number().finite(),
+    duration: z.number().int().nonnegative().max(maxAlertDurationSeconds).nullish(),
+    channelId: z.string().nullish(),
+    enabled: z.boolean().optional(),
+    teamId: z.string().nullish(),
+  }),
+
+  updateWorker: z.object({
+    name: refined(workerNameFormatError).transform(value => value.trim()).optional(),
+    hostname: sshHostSchema.transform(value => value.trim()).optional(),
+    sshPort: z.number().int().min(1).max(65535).optional(),
+    sshUser: sshUserSchema.transform(value => value.trim()).optional(),
+    labels: z.union([z.record(z.string(), z.string()).transform(value => JSON.stringify(value)), z.string()]).nullish(),
+    status: z.enum(['online', 'offline', 'provisioning', 'error']).optional(),
+  }),
+
   provisionWorker: z.object({
     workerId: z.string().uuid(),
     sshPrivateKey: z.string().min(1).max(50000),
@@ -245,10 +269,13 @@ export const schemas = {
    * to a worker is ordinary; `volumes.worker_id` is nullable.
    */
   createVolume: z.object({
-    name: z.string().min(1).max(100),
+    name: z.string().trim().min(1).max(100).regex(/^[a-zA-Z0-9_.-]+$/, 'Use letters, numbers, dots, underscores or dashes'),
     teamId: z.string().uuid(),
     workerId: z.string().uuid().nullable().optional(),
-    containerPath: z.string().min(1).max(500),
+    containerPath: z.string().trim().min(1).max(500).refine(value => {
+      const path = normalizeHostPath(value);
+      return path !== null && path !== '/' && !path.includes(':');
+    }, 'Enter an absolute container path below /'),
     sizeLimit: z.number().int().positive().nullable().optional(),
   }),
 

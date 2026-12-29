@@ -2,7 +2,7 @@
 import { json } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
 import { db } from '#lib/db/index.ts';
-import { notificationChannels } from '#lib/db/schema.ts';
+import { notificationChannels, alertRules } from '#lib/db/schema.ts';
 import { eq } from 'drizzle-orm';
 import { requireAdminUser, route } from '#lib/server/auth.ts';
 import { channelConfigError, channelTypeError } from '#lib/server/notifications.ts';
@@ -65,7 +65,10 @@ export const DELETE: RequestHandler = route(async ({ params, locals }) => {
     .get();
   if (!existing) return json({ error: 'Channel not found' }, { status: 404 });
 
-  await db.delete(notificationChannels).where(eq(notificationChannels.id, id));
+  db.transaction(tx => {
+    tx.update(alertRules).set({ channelId: null }).where(eq(alertRules.channelId, id)).run();
+    tx.delete(notificationChannels).where(eq(notificationChannels.id, id)).run();
+  });
 
   return json({ success: true });
 });

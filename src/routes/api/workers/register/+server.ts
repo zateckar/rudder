@@ -1,3 +1,4 @@
+import { forgetWorkerInfo } from '#lib/server/worker-info-cache.ts';
 import { json } from '@sveltejs/kit';
 import { db } from '#lib/db/index.ts';
 import { workers } from '#lib/db/schema.ts';
@@ -115,6 +116,7 @@ export async function POST({ request }: { request: Request }) {
     })
     .where(eq(workers.id, worker.id));
 
+  forgetWorkerInfo(worker.id);
   console.log(`[register] Rotated Podman credentials for worker "${worker.name}" (${hostname})`);
 
   return json({ success: true, message: 'Worker registered successfully' });

@@ -4,6 +4,8 @@
  * — which the previous membership check, being conditional on `teamId` being
  * present, did nothing to prevent.
  */
+import { alertMetrics } from '#lib/alert-metrics.ts';
+import { parseJsonBody, schemas } from '#lib/server/validation.ts';
 import { json } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
 import { db } from '#lib/db/index.ts';
@@ -29,20 +31,10 @@ export const GET: RequestHandler = route(async (event) => {
 export const POST: RequestHandler = route(async (event) => {
   requireAdminUser(event);
 
-  const body = await event.request.json();
-  const { name, resourceType, resourceId, metric, operator, threshold, duration, channelId, teamId } = body;
-
-  if (!name || !resourceType || !metric || threshold === undefined) {
-    return json({ error: 'name, resourceType, metric, and threshold are required' }, { status: 400 });
-  }
-
-  if (!['worker', 'container', 'application'].includes(resourceType)) {
-    return json({ error: 'resourceType must be worker, container, or application' }, { status: 400 });
-  }
-
-  const validOperators = ['gt', 'lt', 'gte', 'lte', 'eq'];
-  if (operator && !validOperators.includes(operator)) {
-    return json({ error: `operator must be one of: ${validOperators.join(', ')}` }, { status: 400 });
+  const { name, resourceType, resourceId, metric, operator, threshold, duration, channelId, teamId } =
+    await parseJsonBody(event.request, schemas.alertRule);
+  if (!alertMetrics(resourceType).includes(metric)) {
+    return json({ error: 'Metric unavailable for this resource type' }, { status: 400 });
   }
 
   // Validate channelId exists if provided

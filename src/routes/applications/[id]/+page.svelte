@@ -1464,7 +1464,7 @@
           <a href={route.url} target="_blank" rel="noopener" class="app-url">
             🌐 {route.url}
             {#if route.containerPort}<span class="port-hint">→ {route.containerPort}</span>{/if}
-            <span class="auth-hint" class:protected={route.authenticated}>
+            <span class={['auth-hint', { protected: route.authenticated }]}>
               {route.authenticated ? 'OIDC' : 'no OIDC'}
             </span>
             <span class="ext-icon">↗</span>
@@ -1501,7 +1501,7 @@
 
   {#snippet actions()}
     {#if data.worker && data.worker.status === 'online'}
-      {@const hasContainers = data.containers.length > 0}
+      {const hasContainers = $derived(data.containers.length > 0)}
       <button class="btn-header {hasContainers ? 'btn-redeploy' : 'btn-success'}" onclick={() => deployApp('deploy')} disabled={deploying || operationRunning} title="Deploy or redeploy the application">
         {deploying || operationRunning ? 'Deploying…' : hasContainers ? '↻ Redeploy' : '▶ Deploy'}
       </button>
@@ -1546,7 +1546,7 @@
     <span class="badge">{operation.kind} · {operation.status}</span>
     <span>{operation.status === 'running' ? operationStages[operation.stage] : operation.message}</span>
     {#if operation.status === 'failed' && operation.deploymentId}
-      {@const deploymentId = operation.deploymentId}
+      {const deploymentId = $derived(operation.deploymentId)}
       <button class="btn-secondary btn-sm" type="button" onclick={() => revealDeployFailure(deploymentId)}>View deployment details</button>
     {/if}
   </div>
@@ -1695,7 +1695,7 @@
 <!-- ── Tabs ────────────────────────────────────────────────────────────── -->
 <div class="tabs">
   {#each [['containers','Containers'],['metrics','Metrics'],['storage','Storage'],['firewall','Firewall'],['config','Configuration'],['deployments','Deployments']] as [id, label]}
-    <button class:active={activeTab === id} onclick={() => activeTab = id}>{label}</button>
+    <button class={{ active: activeTab === id }} onclick={() => activeTab = id}>{label}</button>
   {/each}
 </div>
 
@@ -1712,16 +1712,16 @@
     {:else}
       <div class="containers-list">
         {#each data.containers as container}
-          {@const busy = containerBusy[container.id] ?? false}
-          {@const isRunning = container.status === 'running'}
+          {const busy = $derived(containerBusy[container.id] ?? false)}
+          {const isRunning = $derived(container.status === 'running')}
           <!-- A superseded generation. Traefik is not routing to it, so starting
                it produces a second running copy serving nothing, and updating it
                pulls an image for a version that is on its way out. Neither is
                ever what someone wants; both were one click away. -->
-          {@const isSuperseded = container.state === 'draining'}
+          {const isSuperseded = $derived(container.state === 'draining')}
           <!-- The fleet sweep writes this when Podman has no container with the
                row's id. There is nothing to act on but the record itself. -->
-          {@const isGhost = container.status === 'missing'}
+          {const isGhost = $derived(container.status === 'missing')}
           <div class="container-card">
             <div class="container-header">
               <div class="container-title">
@@ -1739,7 +1739,7 @@
                       : 'Superseded — no longer routed, kept so a rollback can restart it'}
                 >g{container.generation} · {container.state}</span>
                 {#if container.status === 'running'}
-                  {@const health = healthStatus[container.containerId]}
+                  {const health = $derived(healthStatus[container.containerId])}
                   {#if health === undefined}
                     <!-- loading -->
                   {:else if health === null}
@@ -1857,7 +1857,7 @@
                 {:else if !imageDetails[container.id]}
                   <p class="error-text">Could not load image details</p>
                 {:else}
-                  {@const img = imageDetails[container.id] as ImageDetails}
+                  {const img = $derived(imageDetails[container.id] as ImageDetails)}
                   <div class="img-info-grid">
                     <div><span class="img-label">Name</span><span class="mono">{img.name}</span></div>
                     <div><span class="img-label">Tag</span><span class="mono">{img.tag}</span></div>
@@ -1919,8 +1919,7 @@
         <span class="range-label">Time range:</span>
         {#each RANGES as r}
           <button
-            class="range-btn"
-            class:active={selectedRange === r}
+            class={['range-btn', { active: selectedRange === r }]}
             onclick={() => selectedRange = r}
             title="Show metrics for last {r}"
           >{r}</button>
@@ -1930,9 +1929,9 @@
 
       <div class="metrics-grid">
         {#each data.containers as container}
-          {@const live = liveMetrics[container.id]}
-          {@const hist = historicalMetrics[container.id] ?? []}
-          {@const loading = histLoading[container.id]}
+          {const live = $derived(liveMetrics[container.id])}
+          {const hist = $derived(historicalMetrics[container.id] ?? [])}
+          {const loading = $derived(histLoading[container.id])}
           <div class="metrics-card">
             <h3>{container.name}</h3>
 
@@ -2099,9 +2098,9 @@
           </thead>
           <tbody>
             {#each deploymentsList as dep, i (dep.id)}
-              {@const isCurrent = dep.id === currentDeploymentId}
-              {@const isBusy = rollbackBusy === dep.id}
-              <tr class="deployment-row" class:latest={isCurrent}>
+              {const isCurrent = $derived(dep.id === currentDeploymentId)}
+              {const isBusy = $derived(rollbackBusy === dep.id)}
+              <tr class={['deployment-row', { latest: isCurrent }]}>
                 <td class="version-cell">
                   <span class="version-number">v{dep.version}</span>
                   {#if isCurrent}
@@ -2142,7 +2141,7 @@
                 </td>
                 <td class="nowrap">
                   {#if dep.finishedAt && dep.createdAt}
-                    {@const ms = new Date(dep.finishedAt).getTime() - new Date(dep.createdAt).getTime()}
+                    {const ms = $derived(new Date(dep.finishedAt).getTime() - new Date(dep.createdAt).getTime())}
                     {#if ms < 1000}
                       &lt;1s
                     {:else if ms < 60000}
@@ -2163,8 +2162,7 @@
                        to itself. -->
                   {#if !isCurrent && dep.status === 'succeeded'}
                     <button
-                      class="btn-act btn-rollback"
-                      class:btn-rollback-fast={dep.fastRollback}
+                      class={['btn-act btn-rollback', { 'btn-rollback-fast': dep.fastRollback }]}
                       onclick={() => rollbackTo(dep)}
                       disabled={isBusy || rollbackBusy !== null || operationRunning}
                       title={dep.fastRollback
@@ -2253,8 +2251,8 @@
       {:else}
         <div class="volumes-list">
           {#each storage.volumes as vol (vol.name)}
-            {@const busy = volumeBusy[vol.name]}
-            <div class="volume-card" class:volume-orphan={!vol.declared}>
+            {const busy = $derived(volumeBusy[vol.name])}
+            <div class={['volume-card', { 'volume-orphan': !vol.declared }]}>
               <div class="volume-head">
                 <div class="volume-title">
                   <h3>{vol.label}</h3>
@@ -2343,7 +2341,7 @@
                     {vol.copies.length} cop{vol.copies.length === 1 ? 'y' : 'ies'} on this worker
                   </p>
                   {#each vol.copies as copy (copy.name)}
-                    {@const copyBusy = volumeBusy[copy.name]}
+                    {const copyBusy = $derived(volumeBusy[copy.name])}
                     <div class="copy-row">
                       <span class="copy-when">{new Date(copy.at).toLocaleString()}</span>
                       <span class="copy-size">{volumeSize(copy)}</span>
@@ -2508,11 +2506,11 @@
           {:else if inspectData[container.id] === null}
             <p class="error">Could not load inspect data</p>
           {:else}
-            {@const c = inspectData[container.id]}
-            {@const state = c.State || {}}
-            {@const config = c.Config || {}}
-            {@const host = c.HostConfig || {}}
-            {@const net = c.NetworkSettings || {}}
+            {const c = $derived(inspectData[container.id])}
+            {const state = $derived(c.State || {})}
+            {const config = $derived(c.Config || {})}
+            {const host = $derived(c.HostConfig || {})}
+            {const net = $derived(c.NetworkSettings || {})}
 
             <!-- State -->
             <div class="info-group">
@@ -2571,7 +2569,7 @@
               <div class="info-group">
                 <h4>Network</h4>
                 {#each Object.entries(net.Networks) as [name, nw]}
-                  {@const network = nw as any}
+                  {const network = $derived(nw as any)}
                   <div class="net-card">
                     <span class="net-name">{name}</span>
                     <div class="kv-grid compact">

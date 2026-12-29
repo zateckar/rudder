@@ -61,7 +61,10 @@ describe('PATCH /api/volumes/[id]', () => {
   });
 
   test('applies the creation rules to the body', async () => {
-    expect((await patch(FREE, { name: '' })).status).toBe(400);
+    for (const body of [{ name: '' }, { name: 'a/b' }, { containerPath: 'relative' },
+      { containerPath: '/' }, { containerPath: '/foo:rw' }]) {
+      expect((await patch(FREE, body)).status).toBe(400);
+    }
     expect((await patch(FREE, { name: 'x'.repeat(101) })).status).toBe(400);
     expect((await patch(FREE, { containerPath: '' })).status).toBe(400);
     expect((await patch(FREE, { sizeLimit: -5 })).status).toBe(400);

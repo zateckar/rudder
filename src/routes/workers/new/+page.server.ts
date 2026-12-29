@@ -16,10 +16,14 @@ export const actions = {
     if (!isAdmin(ctx)) return fail(403, { error: 'Admin access required' });
 
     const formData = await event.request.formData();
-    const name = formData.get('name')?.toString();
-    const hostname = formData.get('hostname')?.toString();
-    const sshPort = parseInt(formData.get('sshPort')?.toString() || '22');
-    const sshUser = formData.get('sshUser')?.toString();
+    const name = formData.get('name')?.toString().trim();
+    const hostname = formData.get('hostname')?.toString().trim();
+    const portText = formData.get('sshPort')?.toString().trim() || '22';
+    const sshPort = Number(portText);
+    if (!/^\d+$/.test(portText) || !Number.isInteger(sshPort) || sshPort < 1 || sshPort > 65535) {
+      return fail(400, { error: 'SSH port must be an integer from 1 to 65535.' });
+    }
+    const sshUser = formData.get('sshUser')?.toString().trim();
     const baseDomain = formData.get('baseDomain')?.toString() || '';
 
     if (!name || !hostname || !sshUser) {

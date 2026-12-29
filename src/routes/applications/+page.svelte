@@ -146,11 +146,11 @@
       <option value="partial">Partial</option>
     </select>
   </div>
-  {@const filteredApps = data.applications.filter((app: any) => {
+  {const filteredApps = $derived(data.applications.filter((app: any) => {
     const matchesSearch = !searchQuery || app.name.toLowerCase().includes(searchQuery.toLowerCase());
     const matchesStatus = statusFilter === 'all' || app.status?.label === statusFilter;
     return matchesSearch && matchesStatus;
-  })}
+  }))}
   {#if filteredApps.length === 0}
     <div class="empty-state">
       <p>No applications match your search.</p>
@@ -158,7 +158,7 @@
   {:else}
   <div class="applications-list">
     {#each filteredApps as app}
-      {@const team = data.teams?.find((t: any) => t.id === app.teamId)}
+      {const team = $derived(data.teams?.find((t: any) => t.id === app.teamId))}
       <div class="app-row {app.status.color}">
         <div class="app-status">
           <span class="status-dot {app.status.color}" title={app.status.label}></span>

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { alertMetrics, maxAlertDurationSeconds } from '#lib/alert-metrics.ts';
   import { formatDateTime as formatDate } from '#lib/format.ts';
   import { showToast } from '#lib/client/toast.svelte.ts';
   import { confirmAction } from '#lib/client/dialog.svelte.ts';
@@ -107,6 +108,8 @@
     const res = await fetch(`/api/notifications/${id}`, { method: 'DELETE' });
     if (res.ok) {
       channels = channels.filter(ch => ch.id !== id);
+      rules = rules.map(r => r.channelId === id ? { ...r, channelId: null } : r);
+      if (ruleChannelId === id) ruleChannelId = '';
       showToast('success', 'Channel deleted');
     } else {
       const body = await res.json().catch(() => ({}));
@@ -140,14 +143,7 @@
   let ruleChannelId = $state('');
   let ruleSaving = $state(false);
 
-  const workerMetricOptions = ['cpu_percent', 'mem_percent', 'disk_percent', 'mem_usage_bytes', 'disk_usage_bytes', 'containers_running', 'updates_pending', 'updates_security', 'reboot_required'];
-  const containerMetricOptions = ['cpu_percent', 'mem_percent', 'mem_usage_bytes', 'net_rx_bytes', 'net_tx_bytes'];
-
-  let availableMetrics = $derived(
-    ruleResourceType === 'worker' ? workerMetricOptions :
-    ruleResourceType === 'container' ? containerMetricOptions :
-    containerMetricOptions
-  );
+  const availableMetrics = $derived(alertMetrics(ruleResourceType));
 
   function resetRuleForm() {
     ruleName = '';
@@ -200,7 +196,7 @@
               : r
           );
           resetRuleForm();
-        }
+        } else throw new Error((await res.json()).error || 'Could not update rule');
       } else {
         const res = await fetch('/api/alerts', {
           method: 'POST',
@@ -235,10 +231,10 @@
             updatedAt: new Date().toISOString(),
           }];
           resetRuleForm();
-        }
+        } else throw new Error((await res.json()).error || 'Could not create rule');
       }
     } catch (e) {
-      console.error('Failed to save rule:', e);
+      showToast('error', e instanceof Error ? e.message : 'Failed to save rule');
     } finally {
       ruleSaving = false;
     }
@@ -427,7 +423,10 @@
         </div>
         <div class="form-group">
           <label for="rule-resource-type">Resource Type</label>
-          <select id="rule-resource-type" bind:value={ruleResourceType}>
+          <select id="rule-resource-type" bind:value={ruleResourceType} onchange={() => {
+            ruleResourceId = '';
+            ruleMetric = 'cpu_percent';
+          }}>
             <option value="worker">Worker</option>
             <option value="container">Container</option>
             <option value="application">Application</option>
@@ -465,7 +464,7 @@
         </div>
         <div class="form-group">
           <label for="rule-duration">Duration (seconds) <span class="optional">optional</span></label>
-          <input type="number" id="rule-duration" bind:value={ruleDuration} placeholder="e.g. 300" />
+          <input type="number" id="rule-duration" min="0" max={maxAlertDurationSeconds} step="1" bind:value={ruleDuration} placeholder="e.g. 300" />
         </div>
       </div>
       <div class="form-group">
@@ -561,8 +560,8 @@
         </thead>
         <tbody>
           {#each events as ev (ev.id)}
-            {@const severity = getSeverityFromValue(ev.value, ev.threshold)}
-            <tr class:acknowledged={ev.acknowledged}>
+            {const severity = $derived(getSeverityFromValue(ev.value, ev.threshold))}
+            <tr class={{ acknowledged: ev.acknowledged }}>
               <td class="cell-date">{formatDate(ev.createdAt)}</td>
               <td>
                 <span class="badge severity-{severity}">{severity}</span>

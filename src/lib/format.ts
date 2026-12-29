@@ -29,12 +29,12 @@ export function formatBytes(
   options: FormatBytesOptions = {},
 ): string {
   const { empty = '—', decimals } = options;
-  if (bytes == null || Number.isNaN(bytes)) return empty;
+  if (bytes == null || !Number.isFinite(bytes)) return empty;
   if (bytes === 0) return '0 B';
 
   const negative = bytes < 0;
   const value = Math.abs(bytes);
-  const index = Math.min(Math.floor(Math.log(value) / Math.log(1024)), BYTE_UNITS.length - 1);
+  const index = Math.max(0, Math.min(Math.floor(Math.log(value) / Math.log(1024)), BYTE_UNITS.length - 1));
   const scaled = value / 1024 ** index;
   const places = decimals ?? (index === 0 ? 0 : 1);
   return `${negative ? '-' : ''}${scaled.toFixed(places)} ${BYTE_UNITS[index]}`;

@@ -133,7 +133,7 @@
 
     {#if activeSessionId}
       <div class="learning-summary" role="status">
-        <span class="badge session-status" class:enrolled={status === 'Enrolled'}>{status}</span>
+        <span class={['badge session-status', { enrolled: status === 'Enrolled' }]}>{status}</span>
         {#if session}
           <span>{reviewedRequests.length} expected {reviewedRequests.length === 1 ? 'request' : 'requests'}</span>
           <span>{alerts.length} matching {alerts.length === 1 ? 'alert' : 'alerts'}</span>
@@ -179,7 +179,7 @@
 
     {#if comparisonMessage}<p class="error-msg learning-block" role="alert">{comparisonMessage}</p>{/if}
     {#if comparison}
-      {@const improved = comparison.legitimate.filter((row) => row.matchedRule && row.improved.length).length}
+      {const improved = $derived(comparison.legitimate.filter((row) => row.matchedRule && row.improved.length).length)}
       <section class="learning-block comparison" aria-label="CrowdSec proposal comparison">
         <h3>Proposed removal of <code>{comparison.change.ruleId}</code></h3>
         <p>{comparison.eligibleForReview ? 'Evidence supports operator review.' : 'Evidence does not support the proposal.'}</p>

@@ -109,7 +109,7 @@
     {/if}
   </fieldset>
   {#if message}
-    <p class:error={failed} role={failed ? 'alert' : 'status'}>{message}</p>
+    <p class={{ error: failed }} role={failed ? 'alert' : 'status'}>{message}</p>
   {/if}
 </form>
 

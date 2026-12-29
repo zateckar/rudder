@@ -62,6 +62,7 @@ export function readWorkerInfo(workerId: string, maxAgeMs: number): WorkerInfoSn
 /** Drop a worker's entry. For deletion, so a removed worker leaves nothing behind. */
 export function forgetWorkerInfo(workerId: string): void {
   snapshots.delete(workerId);
+  platforms.delete(workerId);
 }
 
 // ── Platform versions ────────────────────────────────────────────────────────

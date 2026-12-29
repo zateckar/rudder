@@ -25,7 +25,11 @@
 
 {#if showLayout}
   <AppLayout user={data.user} teams={data.teams} pathname={page.url.pathname}>
-    {@render children()}
+    <!-- A reused detail route must not carry a previous app's storage,
+         command history or worker credentials across an id change. -->
+    {#key page.params.id}
+      {@render children()}
+    {/key}
   </AppLayout>
 {:else}
   {@render children()}

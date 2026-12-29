@@ -22,6 +22,7 @@ import { db, sqlite } from '#lib/db/index.ts';
 import { containers, workers, containerMetrics, workerMetrics, workerPings } from '#lib/db/schema.ts';
 import { and, eq, lt, ne, sql } from 'drizzle-orm';
 import { getRestPodmanClient } from './podman-client';
+import { workerMemory } from '#lib/server/worker-memory.ts';
 import { getHostStatsHttp } from './host-metrics-http';
 import type { HostStats } from './host-metrics';
 import { publishWorkerInfo } from './worker-info-cache';
@@ -362,10 +363,7 @@ export async function persistSweep(sweep: WorkerSweep, now: Date): Promise<void>
 
   const host = sweep.sysInfo.host || {};
   const store = sweep.sysInfo.store || {};
-  const memTotal = host.memTotal || null;
-  const memFree = host.memFree || null;
-  const memUsed = memTotal && memFree ? memTotal - memFree : null;
-  const memPercent = memTotal && memUsed ? Math.round((memUsed / memTotal) * 10000) / 100 : null;
+  const { memTotal, memUsed, memPercent } = workerMemory(host);
 
   let diskUsage: number | null = null;
   if (sweep.systemDf) {
