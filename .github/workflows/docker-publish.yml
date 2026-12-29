@@ -23,7 +23,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       # Test on the Bun the release image ships, read from its pinned base image.
       - name: Read the image's Bun version
@@ -55,10 +55,10 @@ jobs:
         working-directory: worker
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Setup Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           # Same toolchain as the worker-build stage of the Dockerfile.
           go-version: '1.27'
@@ -78,7 +78,7 @@ jobs:
     timeout-minutes: 25
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
       - name: Verify the patched engine against the provisioning pin
         env:
           CONTAINER_RUNTIME: docker
@@ -95,7 +95,7 @@ jobs:
       id-token: write
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
