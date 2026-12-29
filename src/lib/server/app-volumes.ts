@@ -30,6 +30,7 @@ import type { PodmanVolume } from './podman';
 import { withPodman } from './podman-client';
 import { APP_ID_LABEL, desiredState, podmanName, type DesiredApp } from './reconcile';
 import { ManifestError } from './deploy/plan';
+import { readInventory } from './volume-inventory';
 import { namedVolumeMounts } from './deployment-volumes';
 import {
   COPY_SOURCE_LABEL,
@@ -80,6 +81,7 @@ export interface AppVolume {
   declared: boolean;
   /** It exists on the worker. False for a volume declared but never deployed. */
   present: boolean;
+  state?: 'unknown' | 'not created yet' | 'available' | 'in use' | 'in use elsewhere' | 'broken';
   /** Null when the worker could not be asked, not when the volume is empty. */
   sizeBytes: number | null;
   mountpoint: string | null;
@@ -108,6 +110,7 @@ export interface OtherMount {
 
 export interface AppStorage {
   volumes: AppVolume[];
+  usageWarning?: string;
   otherMounts: OtherMount[];
   /** Why the worker could not be asked, when it could not. Sizes are null throughout. */
   unreachable: string | null;
@@ -128,6 +131,9 @@ interface RegistryEntry {
 
 export interface WorkerVolumeSnapshot {
   volumes: PodmanVolume[];
+  broken?: Set<string>;
+  fallback?: boolean;
+  active?: Map<string, Set<string>> | null;
   /**
    * Volume name → bytes, from one `system/df`. Null when sizes were not asked
    * for, which leaves every `sizeBytes` null rather than zero — see
@@ -179,6 +185,7 @@ export function buildAppStorage(input: BuildAppStorageInput): AppStorage {
         origin: originOf(name),
         declared,
         present: false,
+        state: snapshot ? 'not created yet' : 'unknown',
         sizeBytes: null,
         mountpoint: null,
         targets: [],
@@ -248,7 +255,7 @@ export function buildAppStorage(input: BuildAppStorageInput): AppStorage {
         const entry = {
           name: found.name,
           at: copy.at,
-          sizeBytes: snapshot.usage ? (snapshot.usage.get(found.name) ?? 0) : null,
+          sizeBytes: snapshot.usage?.get(found.name) ?? null,
         };
         const source = found.labels?.[COPY_SOURCE_LABEL];
         const index = source ? copiesBySource : copiesByBase;
@@ -271,8 +278,13 @@ export function buildAppStorage(input: BuildAppStorageInput): AppStorage {
         // be done to it from here either way; see `assertNotAnotherApps`.
         continue;
       }
+      const users = snapshot.active?.get(found.name);
+      volume.state = snapshot.broken?.has(found.name) ? 'broken'
+        : !snapshot.active ? 'unknown'
+        : users?.has(appId) ? 'in use'
+        : users?.size ? 'in use elsewhere' : 'available';
       volume.mountpoint = found.mountpoint;
-      volume.sizeBytes = snapshot.usage ? (snapshot.usage.get(found.name) ?? 0) : null;
+      volume.sizeBytes = snapshot.usage?.get(found.name) ?? null;
     }
 
     for (const volume of byName.values()) {
@@ -291,6 +303,9 @@ export function buildAppStorage(input: BuildAppStorageInput): AppStorage {
     ),
     otherMounts,
     unreachable: input.unreachable,
+    usageWarning: snapshot?.fallback
+      ? 'Podman could not report total disk usage. Individual measurements are shown where available.'
+      : undefined,
     manifestError: input.manifestError,
   };
 }
@@ -355,8 +370,7 @@ async function referencedRegistry(
  * `sizes` defaults to false because `system/df` is the expensive half by a wide
  * margin — it is the only place Podman reports volume usage and it computes it by
  * walking the storage tree — and the callers that resolve a volume in order to
- * *act* on it never read a size. Only the listing endpoint pays for it. When it
- * is wanted, the two calls go out together rather than one after the other.
+ * *act* on it never read a size. Only the listing views pay for measurements and live mount inspection.
  */
 export async function appStorage(
   app: typeof applications.$inferSelect,
@@ -380,7 +394,7 @@ interface WorkerVolumeRead {
 }
 
 /**
- * `listVolumes`, and `system/df` when sizes are wanted, sent together.
+ * Only inventory failure makes storage unavailable. Measurements are optional.
  *
  * Never throws: a worker that cannot be asked is described rather than raised,
  * because every caller still has a declared list worth showing.
@@ -390,13 +404,13 @@ async function readWorkerVolumes(
   sizes: boolean,
 ): Promise<WorkerVolumeRead> {
   try {
-    const snapshot = await withPodman(worker, async (client) => {
-      const [volumes, usage] = await Promise.all([
-        client.listVolumes(),
-        sizes ? client.volumeUsage() : Promise.resolve(null),
-      ]);
-      return { volumes, usage };
-    });
+    const owners = new Map<string, string>();
+    if (sizes) {
+      const rows = db.select({ id: containers.containerId, app: containers.applicationId })
+        .from(containers).where(eq(containers.workerId, worker.id)).all();
+      for (const row of rows) if (row.app && row.id) owners.set(row.id, row.app);
+    }
+    const snapshot = await withPodman(worker, client => readInventory(client, sizes, owners));
     return { snapshot, unreachable: null };
   } catch (e: unknown) {
     return {
@@ -542,11 +556,11 @@ export function unclaimedVolumes(
     if (!snapshot) continue;
     const names = claimed.get(worker.id) ?? new Set<string>();
     for (const v of snapshot.volumes) {
-      if (names.has(v.name)) continue;
+      if (names.has(v.name) || snapshot.broken?.has(v.name)) continue;
       out.push({
         worker,
         name: v.name,
-        sizeBytes: snapshot.usage ? (snapshot.usage.get(v.name) ?? 0) : null,
+        sizeBytes: snapshot.usage?.get(v.name) ?? null,
         createdAt: v.createdAt,
       });
     }
@@ -631,6 +645,7 @@ export async function requireAppVolume(
         label: `${owner.label} (copy)`,
         declared: false,
         present: true,
+        state: 'available',
         sizeBytes: copy.sizeBytes,
         targets: [],
         registryId: null,

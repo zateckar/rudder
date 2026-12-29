@@ -120,6 +120,12 @@
   {#if showForm}
     <div class="card form-card">
       <h2>Create Volume</h2>
+      <p>Each application gets its own storage for this registry entry.</p>
+      {#if formData.name.trim() && data.appVolumes.some((v: { label: string; workerName: string | null }) =>
+        v.label === formData.name.trim() && (!formData.workerId || data.workers.some((w: { id: string; name: string }) =>
+          w.id === formData.workerId && w.name === v.workerName)))}
+        <p class="notice" role="alert">An application already uses this volume name. A registry entry will not share its data. Choose a distinct name to avoid confusion.</p>
+      {/if}
       <form onsubmit={createVolume}>
         <div class="form-grid">
           <div class="form-group">
@@ -267,6 +273,17 @@
         Every volume an application uses or has left behind, including the ones a compose file or
         Kubernetes manifest created. Back up, copy or delete them from the application's Storage tab.
       </p>
+      {#if data.fallbackWorkers.length}
+        <p class="notice">Podman could not calculate disk usage on {data.fallbackWorkers.join(', ')}. Individual measurements are shown where available.</p>
+      {/if}
+      {#if data.brokenVolumes.length}
+        <div class="notice" role="alert">
+          <strong>Volume directories missing on workers</strong>
+          {#each data.brokenVolumes as v}
+            <div>{v.worker} · <code>{v.name}</code></div>
+          {/each}
+        </div>
+      {/if}
       {#if data.unreachableWorkers.length > 0}
         <p class="notice">
           Could not reach {data.unreachableWorkers.join(', ')} — sizes and leftover volumes there are not shown.
@@ -307,15 +324,12 @@
             <td>
               {#if v.origin === 'foreign'}
                 <span class="state warn" title="The name belongs to another application; deploys refuse to mount it">another application's</span>
-              {:else if !v.declared}
-                <span class="state warn" title="The manifest no longer mentions it, but it still holds data on the worker">left over</span>
-              {:else if !v.present}
-                <span class="state" title="Created on the next deploy">not created yet</span>
               {:else}
-                <span class="state ok">in use</span>
+                <span class="state" class:warn={v.state === 'broken' || v.state === 'in use elsewhere'} class:ok={v.state === 'in use'}>{v.state}</span>
+                {#if !v.declared}<span class="state warn">left over</span>{/if}
               {/if}
-              {#if v.origin === 'shared'}
-                <span class="state" title="Not namespaced to this application — any application on the worker naming it gets the same volume">shared name</span>
+              {#if v.alsoDeclaredBy.length}
+                <span class="state warn">also declared by {v.alsoDeclaredBy.join(', ')}</span>
               {/if}
             </td>
           </tr>

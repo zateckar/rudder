@@ -557,6 +557,8 @@ function parseK8sContainer(
       mounts.push({
         kind: 'volume',
         name: claim,
+        ...(String(metadata.annotations?.['rudder.dev/shared-volumes'] ?? '')
+          .split(',').some((value) => value.trim() === claim) ? { shared: true } : {}),
         target: vm.mountPath,
         mode: vm.readOnly || declared.persistentVolumeClaim.readOnly ? 'ro' : 'rw',
       });

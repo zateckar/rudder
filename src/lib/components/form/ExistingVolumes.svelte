@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { confirmAction } from '#lib/client/dialog.svelte.ts';
   import { formatBytes } from '#lib/format.ts';
   import { showToast } from '#lib/client/toast.svelte.ts';
   import {
@@ -122,12 +123,21 @@
     return appType === 'compose' ? composeSnippet(c) : k8sVolumeSnippet(c.name, path, readOnly);
   }
 
-  function use(c: Candidate) {
+  async function use(c: Candidate) {
     const { path, readOnly } = choice[c.name];
     if (!path.startsWith('/')) {
       showToast('error', 'The mount path must be an absolute path inside the container, such as /data.');
       return;
     }
+    if (appType === 'k8s' && snippetFor === c.name) {
+      snippetFor = null;
+      return;
+    }
+    if (!await confirmAction({
+      title: `Share "${c.name}" with this application?`,
+      body: `${c.apps.join(', ')} already declare this volume. ${readOnly ? 'The new application can read their files.' : 'Changes and deletions affect every application using it.'}`,
+      confirmLabel: 'Share volume',
+    })) return;
     if (appType === 'k8s') {
       snippetFor = snippetFor === c.name ? null : c.name;
       return;
@@ -162,7 +172,8 @@
       empty — a model cache, a dataset — and both applications read and write the same data, live.
       {#if appType === 'k8s'}
         A Kubernetes manifest mounts one through a <code>persistentVolumeClaim</code> whose
-        <code>claimName</code> is the volume's name.
+        <code>claimName</code> is the volume's name. Add the comma-separated claim names to
+        <code>metadata.annotations["rudder.dev/shared-volumes"]</code> on the workload.
       {/if}
     </p>
 
@@ -180,11 +191,20 @@
           <div class="candidate-head">
             <code class="vol-name">{c.name}</code>
             <span class="meta">
-              {c.sizeBytes != null ? formatBytes(c.sizeBytes) : c.present ? '' : 'not created yet'}
+              {c.sizeBytes != null ? formatBytes(c.sizeBytes) : c.present ? '' : unreachable ? 'unknown' : 'not created yet'}
               · used by {c.apps.join(', ')}{c.paths.length ? ` at ${c.paths.join(', ')}` : ''}
             </span>
             {#if used}<span class="badge">in this manifest</span>{/if}
           </div>
+          {#if used}
+            <p class="match" role="alert">This name also appears in {c.apps.join(', ')}. Use a unique name for private data.
+              {#if appType === 'compose'}
+                To share intentionally, set <code>external: true</code> under <code>volumes.{c.name}</code>.
+              {:else}
+                To share intentionally, include <code>{c.name}</code> in the workload annotation <code>rudder.dev/shared-volumes</code>.
+              {/if}
+            </p>
+          {/if}
           {#if match && !used}
             <p class="match">
               Fits <code>{match.source}:{match.target}</code> in <strong>{match.service}</strong> — using it
@@ -203,7 +223,7 @@
               <input type="text" bind:value={choice[c.name].path} placeholder="/data" aria-label="Mount path" />
               <label class="ro"><input type="checkbox" bind:checked={choice[c.name].readOnly} /> read-only</label>
               <button type="button" class="btn-add" onclick={() => use(c)}>
-                {appType === 'compose' ? 'Use' : snippetFor === c.name ? 'Hide' : 'Show YAML'}
+                {appType === 'compose' ? 'Share volume' : snippetFor === c.name ? 'Hide' : 'Show YAML'}
               </button>
             </div>
           {/if}

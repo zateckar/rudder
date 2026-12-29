@@ -88,6 +88,7 @@ function volumeRefusals(
   evidence: WorkerVolumeEvidence,
   workerApps: Application[],
   registryRows: RegistryVolume[],
+  shared = new Set<string>(),
 ): Map<string, string> {
   const refused = new Map<string, string>();
   const refuse = (name: string, reason: string) => { if (!refused.has(name)) refused.set(name, reason); };
@@ -98,6 +99,9 @@ function volumeRefusals(
   const appById = new Map(workerApps.map((a) => [a.id, a]));
   const byId = new Map(rows.map((r) => [r.containerId, r]));
   const attributable = new Set<string>();
+  const ownMounts = new Set<string>();
+  const neighbours = new Map<string, string>();
+  const otherMounts = new Map<string, Set<string>>();
   for (const live of evidence.observed) {
     // Names and application labels alone do not transfer a container's data
     // to a tenant. Adoption records its concrete worker container id.
@@ -110,6 +114,13 @@ function volumeRefusals(
         continue;
       }
       attributable.add(name);
+      if (owner.id === claimant.appId) ownMounts.add(name);
+      else {
+        neighbours.set(name, owner.name);
+        const ids = otherMounts.get(name) ?? new Set<string>();
+        ids.add(owner.id);
+        otherMounts.set(name, ids);
+      }
     }
   }
 
@@ -118,22 +129,39 @@ function volumeRefusals(
   const teamById = new Map(teamRows.map((t) => [t.id, t]));
   const volumeRegistry = new Map(registryRows.map((v) => [v.id, { name: v.name, containerPath: v.containerPath }]));
   for (const other of workerApps) {
-    if (sameOwner(other)) continue;
+    if (other.id === claimant.appId) continue;
     let declared: Set<string>;
     try {
       const desired = desiredState({ app: other, worker, team: teamById.get(other.teamId ?? ''), volumeRegistry });
+      // An existing owner may keep its private declaration when a peer
+      // explicitly joined. Two pre-existing implicit mounts need a decision.
+      for (const c of desired.containers) {
+        for (const m of c.planned.mounts) {
+          if (m.kind === 'volume' && m.shared) otherMounts.get(m.name)?.delete(other.id);
+        }
+      }
       declared = new Set(desired.containers.flatMap((c) => c.planned.mounts.flatMap((m) => m.kind === 'volume' ? [m.name] : [])));
     } catch {
       // A broken manifest cannot erase ownership: live mounts are checked above.
       continue;
     }
     for (const name of requested) {
+      if (sameOwner(other)) {
+        if (declared.has(name)) neighbours.set(name, other.name);
+        continue;
+      }
       // Saving a manifest cannot take ownership away from an existing mount.
       if (!attributable.has(name) && declared.has(name)) refuse(name, `Volume "${name}" is reserved by another application team. Use an application-scoped volume.`);
     }
   }
 
   for (const name of requested) {
+    // A competing declaration cannot lock an existing owner out of its data.
+    // The candidate picker previews an explicit opt-in, not an ordinary mount.
+    const soleOwner = ownMounts.has(name) && !otherMounts.get(name)?.size;
+    if (claimant.appId && neighbours.has(name) && !soleOwner && !shared.has(name)) {
+      refuse(name, `Volume "${name}" is already used or declared by "${neighbours.get(name)}". Choose a unique name or explicitly share the data using external: true in Compose, the rudder.dev/shared-volumes annotation in Kubernetes, or shared: true on a single-container named mount.`);
+    }
     if (evidence.present.has(name) && !attributable.has(name)) {
       refuse(name, `Volume "${name}" already exists on the worker without an attributable application mount. Adopt its container or recover it into an application-scoped volume before deploying.`);
     }
@@ -207,6 +235,9 @@ export async function assertDeploymentVolumeAccess(
   }
   if (requested.size === 0) return;
 
-  const [first] = volumeRefusals({ appId: app.id, teamId: app.teamId }, worker, requested, evidence, workerApps, registryRows).values();
+  const shared = new Set(plan.containers.flatMap((c) => c.mounts.flatMap((m) =>
+    m.kind === 'volume' && m.shared ? [m.name] : [],
+  )));
+  const [first] = volumeRefusals({ appId: app.id, teamId: app.teamId }, worker, requested, evidence, workerApps, registryRows, shared).values();
   if (first) throw new AuthorizationError(first, 409);
 }

@@ -40,7 +40,7 @@ export type MountIntent =
   /** A directory on the worker's filesystem. Subject to the allow-list. */
   | { kind: 'bind'; source: string; target: string; mode: string }
   /** A named Podman volume. Deployment additionally checks tenant access. */
-  | { kind: 'volume'; name: string; target: string; mode: string }
+  | { kind: 'volume'; name: string; shared?: boolean; target: string; mode: string }
   /** Memory-backed and gone when the container stops. */
   | { kind: 'tmpfs'; target: string; options?: string };
 

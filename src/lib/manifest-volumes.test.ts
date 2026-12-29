@@ -75,6 +75,13 @@ describe('useVolumeInCompose', () => {
     expect(parse(twice).volumes).toEqual({ cache: { external: true } });
   });
 
+  test('confirms an empty declaration and leaves conflicting settings for manual review', () => {
+    const existing = `${compose}\nvolumes:\n  cache:\n`;
+    expect(parse(useVolumeInCompose(existing, 'api', 'cache', '/cache')!).volumes.cache.external).toBe(true);
+    expect(useVolumeInCompose(existing + '    external: false\n', 'api', 'cache', '/cache')).toBeNull();
+    expect(useVolumeInCompose(compose + '\nvolumes: {}\n', 'api', 'cache', '/cache')).toBeNull();
+  });
+
   test('adds to a top-level volumes block that is already there', () => {
     const withBlock = `${compose}\nvolumes:\n  app-data:\n    driver: local\n`;
     const out = useVolumeInCompose(withBlock, 'api', 'cache', '/cache')!;

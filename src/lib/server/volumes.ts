@@ -214,6 +214,7 @@ export function isHostPathSource(source: string): boolean {
 export interface AppVolumeMount {
   /** A host path when absolute, otherwise a named volume. */
   hostPath?: string;
+  shared?: boolean;
   containerPath?: string;
   mode?: string;
   volumeId?: string | null;
@@ -274,6 +275,7 @@ export function singleMountIntents(
       intents.push({
         kind: 'volume',
         name: v.hostPath,
+        ...(v.shared === true ? { shared: true } : {}),
         target: v.containerPath,
         mode: v.mode || 'rw',
       });

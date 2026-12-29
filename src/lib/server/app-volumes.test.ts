@@ -486,6 +486,18 @@ describe('the worker\'s side of it', () => {
     expect(storage.volumes[0]).toMatchObject({ present: true, sizeBytes: null });
   });
 
+  test('inventory separates missing, idle, active, broken and unverifiable mounts', () => {
+    const name = 'rudder-abcdef12-db-data';
+    const item = (snap: WorkerVolumeSnapshot) => storageFor(app, { snapshot: snap }).volumes[0];
+    const base = snapshot([[name, 12]]);
+    expect(item(snapshot([])).state).toBe('not created yet');
+    expect(item({ ...base, active: null }).state).toBe('unknown');
+    expect(item({ ...base, active: new Map(), usage: new Map() })).toMatchObject({ state: 'available', sizeBytes: null });
+    expect(item({ ...base, active: new Map([[name, new Set([APP_ID])]]) }).state).toBe('in use');
+    expect(item({ ...base, active: new Map([[name, new Set(['other'])]]) }).state).toBe('in use elsewhere');
+    expect(item({ ...base, broken: new Set([name]) }).state).toBe('broken');
+  });
+
   test('an unreachable worker leaves the declared list intact and the sizes unknown', () => {
     const storage = buildAppStorage({
       appId: APP_ID,
@@ -504,6 +516,7 @@ describe('the worker\'s side of it', () => {
     expect(storage.volumes.map((v) => v.name)).toEqual(['rudder-abcdef12-db-data']);
     expect(storage.volumes[0].sizeBytes).toBeNull();
     expect(storage.unreachable).toContain('could not be reached');
+    expect(storage.volumes[0].state).toBe('unknown');
   });
 });
 

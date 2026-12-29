@@ -3,7 +3,7 @@ import { db, safeWorkerColumns } from '#lib/db/index.ts';
 import { applications, volumes, teams, workers, teamMembers } from '#lib/db/schema.ts';
 import { eq, inArray } from 'drizzle-orm';
 import { requirePageUser } from '#lib/server/auth.ts';
-import { withPodman } from '#lib/server/podman-client.ts';
+import type { FleetStorage } from '#lib/server/app-volumes.ts';
 import { registryVolumeName } from '#lib/server/volumes.ts';
 import { storageForApplications, unclaimedVolumes } from '#lib/server/app-volumes.ts';
 
@@ -63,22 +63,24 @@ export const load: PageServerLoad = async (event) => {
   // file's `./data` or `models:` is a real Podman volume as well — created by
   // the deploy, holding data, costing disk — and this page did not list a
   // single one of them. They are read out of the same intent the deploy acts
-  // on, via `storageForApplications`, which asks each worker once. Both go out
-  // together, so the page waits for the slowest worker once rather than twice.
-  const [enrichedVolumes, fleet] = await Promise.all([
-    withActualSizes(allVolumes),
-    storageForApplications(teamApps, { sizes: true }),
-  ]);
+  // on, via one snapshot per worker including registry sizes.
+  const fleet = await storageForApplications(teamApps, { sizes: true });
+  const enrichedVolumes = await withActualSizes(allVolumes, fleet);
   const appVolumes = fleet.applications.flatMap(({ app, worker, storage }) =>
     storage.volumes.map((v) => ({
       appId: app.id,
       appName: app.name,
       teamId: app.teamId,
       workerName: worker?.name ?? null,
+      alsoDeclaredBy: v.origin === 'shared' ? fleet.applications
+        .filter(other => other.worker?.id === worker?.id && other.app.id !== app.id &&
+          other.storage.volumes.some(item => item.declared && item.name === v.name))
+        .map(other => other.app.name) : [],
       name: v.name,
       label: v.label,
       origin: v.origin,
       declared: v.declared,
+      state: v.state,
       present: v.present,
       sizeBytes: v.sizeBytes,
       targets: v.targets,
@@ -104,6 +106,9 @@ export const load: PageServerLoad = async (event) => {
         }))
       : null,
     unreachableWorkers,
+    fallbackWorkers: [...fleet.workers.values()].filter(w => w.snapshot?.fallback).map(w => w.worker.name),
+    brokenVolumes: everything ? [...fleet.workers.values()].flatMap(w =>
+      [...(w.snapshot?.broken ?? [])].map(name => ({ worker: w.worker.name, name }))) : [],
     teams: allTeams,
     workers: allWorkers,
   };
@@ -132,20 +137,12 @@ interface SizedVolume {
  * renders as "—", and is honest in a way that a zero would not be.
  */
 async function withActualSizes<T extends { id: string; name: string }>(
-  rows: T[],
+  rows: T[], fleet: FleetStorage,
 ): Promise<(T & SizedVolume)[]> {
   if (rows.length === 0) return [];
 
   const wanted = new Set(rows.map((r) => r.id));
-  const apps = await db
-    .select({
-      id: applications.id,
-      name: applications.name,
-      workerId: applications.workerId,
-      volumes: applications.volumes,
-    })
-    .from(applications)
-    .all();
+  const apps = fleet.applications.map(({ app }) => app);
 
   /** volumeId → the applications referencing it, with the worker they run on. */
   const references = new Map<string, { appName: string; workerId: string; podmanName: string }[]>();
@@ -172,33 +169,11 @@ async function withActualSizes<T extends { id: string; name: string }>(
     }
   }
 
-  const workerIds = [...new Set([...references.values()].flat().map((r) => r.workerId))];
-  if (workerIds.length === 0) {
-    return rows.map((r) => ({ ...r, actualSizeMB: null, usedBy: [] }));
-  }
-
-  const workerRows = await db.select().from(workers).where(inArray(workers.id, workerIds)).all();
-  const usageByWorker = new Map<string, Map<string, number>>();
-  await Promise.all(
-    workerRows.map(async (worker) => {
-      if (!worker.podmanApiUrl) return;
-      try {
-        usageByWorker.set(
-          worker.id,
-          await withPodman(worker, (client) => client.volumeUsage()),
-        );
-      } catch (e) {
-        // One unreachable worker must not blank the whole table.
-        console.warn(`[volumes] Could not read volume usage from "${worker.name}":`, e);
-      }
-    }),
-  );
-
   return rows.map((row) => {
     const refs = references.get(row.id) ?? [];
     let bytes: number | null = null;
     for (const ref of refs) {
-      const size = usageByWorker.get(ref.workerId)?.get(ref.podmanName);
+      const size = fleet.workers.get(ref.workerId)?.snapshot?.usage?.get(ref.podmanName);
       if (size === undefined) continue;
       bytes = (bytes ?? 0) + size;
     }

@@ -176,10 +176,10 @@ export function useVolumeInCompose(
 
 /**
  * Add `volume: { external: true }` under the top-level `volumes:` — what the
- * Compose spec says about a volume that exists already. Rudder ignores the
- * block, so this is for the reader and for the file working elsewhere too.
+ * Compose spec says about an existing volume. This is the deployment opt-in
+ * for sharing an existing same-team volume.
  */
-function declareExternal(manifest: string, volume: string): string {
+function declareExternal(manifest: string, volume: string): string | null {
   const all = lines(manifest);
   const at = all.findIndex((l) => l.indent === 0 && /^volumes\s*:/.test(l.text));
   const declaration = (indent: number) => [
@@ -192,12 +192,25 @@ function declareExternal(manifest: string, volume: string): string {
     return `${trimmed}\n\nvolumes:\n${declaration(2).join('\n')}\n`;
   }
   // `volumes: {}` and friends: leave it alone rather than guess.
-  if (keyOf(all[at].text) !== 'volumes') return manifest;
+  if (keyOf(all[at].text) !== 'volumes') return null;
 
   const end = blockEnd(all, at, 0);
   const children = all.slice(at + 1, end).filter((l) => !l.empty);
   const indent = children[0]?.indent ?? 2;
-  if (children.some((l) => l.indent === indent && keyOf(l.text) === volume)) return manifest;
+  for (let i = at + 1; i < end; i++) {
+    if (all[i].empty || all[i].indent !== indent) continue;
+    const key = keyOf(all[i].text);
+    if (!key) return null;
+    if (key !== volume) continue;
+    const fields = all.slice(i + 1, blockEnd(all, i, indent)).filter(l => !l.empty);
+    if (fields.length === 0) {
+      const out = all.map(l => l.text);
+      out.splice(i + 1, 0, declaration(indent)[1]);
+      return out.join('\n');
+    }
+    return fields.some(l => l.indent === fields[0].indent && /^\s*external:\s*true\s*(#.*)?$/.test(l.text))
+      ? manifest : null;
+  }
 
   const out = all.map((l) => l.text);
   out.splice(end, 0, ...declaration(indent));

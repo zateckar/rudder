@@ -50,6 +50,12 @@ async function fixture() {
   return { owner, otherTeam, worker, app, mounted, source, plan };
 }
 
+const sharedCompose = `services:
+  db: { image: postgres:16, volumes: ["pgdata:/data"] }
+volumes:
+  pgdata: { external: true }
+`;
+
 describe('deployment volume authorization', () => {
   test('blocks another team declaration even before the volume exists', async () => {
     const f = await fixture();
@@ -68,9 +74,72 @@ describe('deployment volume authorization', () => {
     }
   });
 
-  test('allows adopted own mounts and explicitly declared same-team sharing', async () => {
+  test('refuses implicit same-team reuse and keeps the existing owner deployable', async () => {
     const f = await fixture();
     const a = await f.app();
+    const b = await f.app();
+    await expect(assertDeploymentVolumeAccess(b, f.worker, f.plan(b), f.source([], []))).rejects.toThrow('explicitly share');
+    const live = await f.mounted(a);
+    await expect(assertDeploymentVolumeAccess(b, f.worker, f.plan(b), f.source([live]))).rejects.toThrow(a.name);
+    await assertDeploymentVolumeAccess(a, f.worker, f.plan(a), f.source([live]));
+  });
+
+  test('two existing implicit mounts need a sharing decision, while an explicit peer preserves owner access', async () => {
+    const f = await fixture();
+    const a = await f.app();
+    const b = await f.app();
+    const source = f.source([await f.mounted(a), await f.mounted(b)]);
+    await expect(assertDeploymentVolumeAccess(a, f.worker, f.plan(a), source)).rejects.toThrow('explicitly share');
+    await db.update(applications).set({ manifest: sharedCompose }).where(eq(applications.id, b.id));
+    await assertDeploymentVolumeAccess(a, f.worker, f.plan(a), source);
+  });
+
+  test('single-container named mounts require a boolean opt-in', async () => {
+    const f = await fixture();
+    const live = await f.mounted(await f.app());
+    for (const shared of ['true', true]) {
+      const a = await f.app(f.owner, {
+        type: 'single', manifest: JSON.stringify({ image: 'postgres:16' }),
+        volumes: JSON.stringify([{ hostPath: 'pgdata', containerPath: '/data', shared }]),
+      });
+      const deploy = assertDeploymentVolumeAccess(a, f.worker, f.plan(a), f.source([live]));
+      if (shared === true) await deploy;
+      else await expect(deploy).rejects.toThrow('explicitly share');
+    }
+  });
+
+  test('Kubernetes sharing needs the exact claim annotation', async () => {
+    const f = await fixture();
+    const live = await f.mounted(await f.app());
+    for (const name of ['other', 'pgdata']) {
+      const manifest = `apiVersion: v1
+kind: Pod
+metadata:
+  name: db
+  annotations:
+    rudder.dev/shared-volumes: cache, ${name}
+spec:
+  containers:
+    - name: db
+      image: postgres:16
+      volumeMounts:
+        - name: data
+          mountPath: /data
+  volumes:
+    - name: data
+      persistentVolumeClaim:
+        claimName: pgdata
+`;
+      const app = await f.app(f.owner, { type: 'k8s', manifest });
+      const deploy = assertDeploymentVolumeAccess(app, f.worker, f.plan(app), f.source([live]));
+      if (name === 'pgdata') await deploy;
+      else await expect(deploy).rejects.toThrow('explicitly share');
+    }
+  });
+
+  test('allows adopted own mounts and explicitly declared same-team sharing', async () => {
+    const f = await fixture();
+    const a = await f.app(f.owner, { manifest: sharedCompose });
     const sameTeam = await f.app();
     const live = await f.mounted(sameTeam);
     await assertDeploymentVolumeAccess(a, f.worker, f.plan(a), f.source([live]));
@@ -192,7 +261,7 @@ describe('deployment volume authorization', () => {
       const source = await c.setup(f);
       const verdict = (await bareVolumeAccessForTeam(f.owner, f.worker, ['pgdata'], source)).get('pgdata');
       // The application the suggestion is for, created only afterwards.
-      const created = await f.app();
+      const created = await f.app(f.owner, { manifest: sharedCompose });
       const deploy = assertDeploymentVolumeAccess(created, f.worker, f.plan(created), source);
       if (c.expected === null) {
         expect(verdict, c.label).toBeNull();

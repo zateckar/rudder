@@ -341,7 +341,10 @@ export function parseCompose(manifest: string, ctx: PlanContext): DeploymentPlan
         const name = source && !source.startsWith('.') && !source.startsWith('~')
           ? source
           : composeVolumeName(ctx.appId, serviceName, volumeBaseName(source, target));
-        mounts.push({ kind: 'volume', name, target, mode: options });
+        mounts.push({
+          kind: 'volume', name, target, mode: options,
+          ...(config.volumes?.[name]?.external === true ? { shared: true } : {}),
+        });
       }
     }
 

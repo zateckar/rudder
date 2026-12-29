@@ -781,6 +781,7 @@
     origin: 'registry' | 'app-scoped' | 'shared' | 'foreign';
     declared: boolean;
     present: boolean;
+    state: string;
     sizeBytes: number | null;
     mountpoint: string | null;
     targets: { container: string; path: string; mode: string }[];
@@ -789,6 +790,7 @@
     copies: VolumeCopy[];
   }
   interface AppStorage {
+    usageWarning?: string;
     volumes: AppVolume[];
     otherMounts: { kind: 'bind' | 'tmpfs'; source: string | null; target: string; container: string }[];
     unreachable: string | null;
@@ -2220,6 +2222,7 @@
           <span class="storage-notice-detail">{storage.manifestError}</span>
         </div>
       {/if}
+      {#if storage.usageWarning}<div class="storage-notice">{storage.usageWarning}</div>{/if}
       {#if storage.unreachable}
         <div class="storage-notice">{storage.unreachable}</div>
       {/if}
@@ -2263,11 +2266,7 @@
                       not declared
                     </span>
                   {/if}
-                  {#if !vol.present}
-                    <span class="pending-badge" title="Declared by the manifest, but not on the worker yet. Podman creates a volume the first time a container mounts it.">
-                      not created yet
-                    </span>
-                  {/if}
+                  <span class="pending-badge">{vol.state === 'broken' ? 'broken · missing directory' : vol.state}</span>
                 </div>
                 <!-- Nothing is offered on another application's volume: the
                      server refuses all four, so a row of buttons that can only
@@ -2275,6 +2274,8 @@
                 <div class="volume-actions">
                   {#if vol.origin === 'foreign'}
                     <span class="text-muted">Owned by another application</span>
+                  {:else if storage.unreachable || vol.state === 'broken'}
+                    <span class="text-muted">Storage unavailable</span>
                   {:else}
                     {#if vol.present}
                       <!-- A plain link, not a fetch: the browser streams the tar
