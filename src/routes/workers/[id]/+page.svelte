@@ -2383,7 +2383,9 @@
       </div>
 
       <!-- Which rules actually fired, and against what -->
-      {#if crowdsec.appsecAlerts?.length}
+      {#if crowdsec.appsecError}
+        <p role="alert" class="help-text">{crowdsec.appsecError}</p>
+      {:else if crowdsec.appsecAlerts?.length}
         <div class="section">
           <div class="section-head">
             <h3>WAF matches by source ({crowdsec.appsecAlerts.length})</h3>

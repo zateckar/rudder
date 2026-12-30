@@ -8,7 +8,7 @@ import {
   groupAppsecBySource,
   isRestartSymptom,
   openCrowdsec,
-  parseAppsecAlerts,
+  readRecentAlerts,
   type AppsecSourceGroup,
   type CscliResult,
   type DecisionsRead,
@@ -22,32 +22,6 @@ import {
   normaliseComment,
   type ExemptionsRead,
 } from '#lib/server/crowdsec-exemptions.ts';
-
-/**
- * Recent AppSec alerts, for the panel that names which rules actually fired.
- *
- * A decision cannot answer that question: the `rule_name` it carries is the
- * first id in the chain, which is usually a CRS initialisation rule that does
- * nothing when disabled. The alert's `rule_ids` is the real list, and it is only
- * on the alert.
- *
- * Best-effort — an empty list on any failure. The decisions above are the part
- * of this tab that must not lie about being complete; this is a convenience for
- * finding rule numbers, and a missing one costs an SSH session, not a bad
- * security decision.
- */
-async function readAppsecAlerts(
-  exec: (cmd: string[]) => Promise<CscliResult>,
-): Promise<AppsecSourceGroup[]> {
-  try {
-    const { stdout, exitCode } = await exec([
-      'cscli', 'alerts', 'list', '-a', '--limit', '200', '-o', 'json',
-    ]);
-    return groupAppsecBySource(parseAppsecAlerts(stdout, exitCode) ?? []);
-  } catch {
-    return [];
-  }
-}
 
 /**
  * Read the worker's active CrowdSec decisions.
@@ -109,6 +83,7 @@ export const GET: RequestHandler = route(async (event) => {
     decisions: [],
     error: 'CrowdSec is not running on this worker, so no decisions could be read.',
   };
+  let appsecError = '';
   let appsecAlerts: AppsecSourceGroup[] = [];
   let exemptions: ExemptionsRead = {
     exemptions: [],
@@ -154,7 +129,14 @@ export const GET: RequestHandler = route(async (event) => {
         const read = await readDecisions(session.exec);
         decisions = read;
         restarting = read.restarting;
-        appsecAlerts = await readAppsecAlerts(session.exec);
+        try {
+          const alerts = await readRecentAlerts(session.exec);
+          appsecError = alerts.error;
+          appsecAlerts = groupAppsecBySource(alerts.rows);
+        } catch (err) {
+          appsecError = crowdsecReadError(err);
+          restarting ||= isRestartSymptom(err);
+        }
         exemptions = await readExemptions(session.exec);
       } catch (err) {
         // An unreachable worker leaves `not_found`, which is what the tab shows.
@@ -196,6 +178,7 @@ export const GET: RequestHandler = route(async (event) => {
     // reporting a fault the admin caused on purpose and cannot act on.
     restarting,
     appsecAlerts,
+    appsecError,
     appsecStatus: '',
     // Same three-field shape as the decisions above, and for the same reason:
     // an empty list and an unanswered question must not both render as "nothing

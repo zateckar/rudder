@@ -150,16 +150,14 @@ describe('verifyGeneration', () => {
     expect(attempt).rejects.toThrow(/Timed out after 5s waiting for web-g2/);
   });
 
-  test('the timeout says the previous version is still serving', async () => {
-    // The sentence matters: it is what tells an operator reading a failed
-    // deploy that they do not have an outage.
+  test('a timeout does not promise that displaced writers are serving', async () => {
     const attempt = verifyGeneration(
       scripted([inspect({ health: 'starting' })]),
       one,
       1_000,
       fakeClock(),
     );
-    expect(attempt).rejects.toThrow(/previous version is still serving/);
+    expect(attempt).rejects.toThrow(/to report healthy\.$/);
   });
 
   test('a container that disappears mid-wait is reported as vanished', async () => {

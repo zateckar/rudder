@@ -30,6 +30,7 @@ import { decrypt } from '#lib/server/encryption.ts';
 import { ensureAppNetwork, teardownAppNetwork } from '#lib/server/networks.ts';
 import { env } from '#lib/server/env.ts';
 import { MountPolicyError, realizeMounts, type MountIntent } from '#lib/server/mounts.ts';
+import { StorageHandoff, writableSources, writableBinds } from './storage-handoff';
 import { assertDeploymentVolumeAccess } from './deployment-volumes';
 import { AuthorizationError } from './auth';
 // Deploys are serialized per worker; see `workerDeployLock`.
@@ -453,8 +454,7 @@ export async function verifyGeneration(
     if (clock.now() >= deadline) {
       throw new Error(
         `Timed out after ${Math.round(timeoutMs / 1000)}s waiting for ` +
-        `${[...waiting.values()].join(', ')} to report healthy. ` +
-        `The previous version is still serving.`,
+        `${[...waiting.values()].join(', ')} to report healthy.`,
       );
     }
     await clock.wait(HEALTH_POLL_MS);
@@ -1119,6 +1119,7 @@ async function deployApplication(
   // was already correct.
   const volumeRegistry = await resolveVolumeRegistry(app.volumes);
 
+  const writers = new Set<string>();
   let desired: DesiredApp;
   try {
     desired = desiredState({
@@ -1133,12 +1134,13 @@ async function deployApplication(
         return port;
       },
     });
-    // Apply the mount policy now, and throw the result away. It is applied
+    // Validate and collect normalized sources before teardown. Policy is applied
     // again per container during creation, but by then the legacy path has
     // already removed the previous generation — so a denied host path would
     // take the application down before saying why.
     for (const { planned } of desired.containers) {
-      realizeMounts(planned.mounts, { owner: app.id });
+      const { binds } = realizeMounts(planned.mounts, { owner: app.id });
+      for (const source of writableBinds(binds)) writers.add(source);
     }
   } catch (e: any) {
     // A manifest that cannot be deployed as written. Nothing has been created,
@@ -1239,6 +1241,8 @@ async function deployApplication(
   // and the failure path used to build a *second* client to discard the failed
   // generation with, leaking that one too.
   let podmanClient: PodmanRestClient | null = null;
+  const handoff = new StorageHandoff();
+  let released = false;
   let cutoverCommitted = false;
   let previousActive: Array<typeof containers.$inferSelect> = [];
 
@@ -1249,8 +1253,7 @@ async function deployApplication(
     const workerSSHConfig = await resolveWorkerSSHConfig(worker);
 
     if (blueGreen) {
-      // Nothing is torn down here. The previous generation keeps serving until
-      // the new one has proved it can, which is the whole point.
+      // Keep old containers for recovery, including writers stopped at startup.
       //
       // The network is not touched either: both generations attach to the same
       // one. Recreating it between generations is what made the Netavark stale
@@ -1398,7 +1401,13 @@ async function deployApplication(
           updatedAt: new Date(),
         });
         options.reportProgress?.('starting');
-        await podmanClient.startContainer(containerResult.Id);
+        if (blueGreen && writers.size && !released) {
+          const previous = db.select().from(containers).where(eq(containers.applicationId, app.id)).all()
+            .filter(row => row.id !== rowId);
+          await handoff.release(podmanClient, previous, writers);
+          released = true;
+        }
+        await handoff.start(podmanClient, containerResult.Id);
         await db.update(containers)
           .set({ status: 'running', updatedAt: new Date() })
           .where(eq(containers.id, rowId));
@@ -1418,7 +1427,7 @@ async function deployApplication(
     if (blueGreen) {
       // ── Verify ────────────────────────────────────────────────────────────
       // Nothing routes to the new containers yet. A failure here throws, and
-      // the catch below removes them; the previous generation never stopped.
+      // the catch below stops candidates and resumes any displaced writers.
       options.reportProgress?.('verifying');
       await verifyGeneration(podmanClient, createdContainers, healthTimeoutMs(app));
 
@@ -1460,6 +1469,7 @@ async function deployApplication(
           const candidateRows = db.select().from(containers).where(inArray(containers.id, [...newRowIds])).all();
           for (const row of candidateRows) await suppressContainerRestart(podmanClient, row);
           revertGenerationCutover(worker.id, previousActive.map((c) => c.id), [...newRowIds], deploymentId, app.id, app.desiredStatus, rollback && originalConfiguration);
+          await handoff.restore(podmanClient);
           for (const row of previousActive) {
             if ((row.desiredStatus ?? app.desiredStatus) === 'running') await restoreContainerRestart(podmanClient, row);
           }
@@ -1490,7 +1500,7 @@ async function deployApplication(
             // pull and a recreate. Its ports stay reserved for the same reason.
             for (const old of superseded) {
               try {
-                await podmanClient.stopContainer(old.containerId);
+                if (!handoff.stopped.has(old.containerId)) await podmanClient.stopContainer(old.containerId);
                 await db
                   .update(containers)
                   // Podman's word for this, not ours. Writing `stopped` here put
@@ -1568,6 +1578,13 @@ async function deployApplication(
         );
       } catch (e: any) {
         console.warn('[deploy] Could not capture container output:', e?.message ?? e);
+      }
+    }
+
+    if (!cutoverCommitted && podmanClient) {
+      try { await handoff.restore(podmanClient); }
+      catch (restoreError) {
+        error = new Error(`${error.message}. Could not restore the previous writers: ${restoreError}`);
       }
     }
 
@@ -1861,12 +1878,21 @@ async function rollbackWithClient(
   deploymentId?: string,
 ): Promise<DeployResult> {
   const restarted: CreatedContainer[] = [];
+  const replicas = replicasOfRetainedGeneration(app, retained, configuration);
+  const restored = replicas === undefined ? configuration : { ...configuration, replicas };
+  const suppressed: typeof current = [];
+  const handoff = new StorageHandoff();
 
   try {
     reportProgress?.('starting');
     for (const row of retained) await suppressContainerRestart(podmanClient, row);
+    const writers = new Set<string>();
     for (const row of retained) {
-      await podmanClient.startContainer(row.containerId);
+      for (const source of writableSources(await podmanClient.getContainer(row.containerId))) writers.add(source);
+    }
+    await handoff.release(podmanClient, current, writers);
+    for (const row of retained) {
+      await handoff.start(podmanClient, row.containerId);
       await db
         .update(containers)
         .set({ status: 'running', updatedAt: new Date() })
@@ -1876,10 +1902,15 @@ async function rollbackWithClient(
 
     reportProgress?.('verifying');
     await verifyGeneration(podmanClient, restarted, healthTimeoutMs(app));
+    reportProgress?.('routing');
+    for (const row of current) {
+      suppressed.push(row);
+      await suppressContainerRestart(podmanClient, row);
+    }
+    commitGenerationCutover(worker.id, retained.map((c) => c.id), current.map((c) => c.id), deploymentId, app.id, 'running', restored);
   } catch (error: any) {
     reportProgress?.('cleaning');
-    // Put it back the way it was. The current generation was never touched, so
-    // the application is still serving whatever it was serving.
+    // Stop the rollback target before resuming the current writers.
     for (const row of restarted) {
       try {
         await podmanClient.stopContainer(row.containerId);
@@ -1890,6 +1921,10 @@ async function rollbackWithClient(
           .where(eq(containers.id, row.rowId));
       } catch { /* best-effort */ }
     }
+    await handoff.restore(podmanClient);
+    for (const row of suppressed) {
+      if ((row.desiredStatus ?? app.desiredStatus) === 'running') await restoreContainerRestart(podmanClient, row);
+    }
     return {
       success: false,
       message: `The retained version did not come back up: ${error.message}`,
@@ -1897,13 +1932,6 @@ async function rollbackWithClient(
     };
   }
 
-  reportProgress?.('routing');
-  // Keep the target boot-ineligible until it is committed active.
-  for (const row of retained) await suppressContainerRestart(podmanClient, row);
-  for (const row of current) await suppressContainerRestart(podmanClient, row);
-  const replicas = replicasOfRetainedGeneration(app, retained, configuration);
-  const restored = replicas === undefined ? configuration : { ...configuration, replicas };
-  commitGenerationCutover(worker.id, retained.map((c) => c.id), current.map((c) => c.id), deploymentId, app.id, 'running', restored);
   for (const row of retained) await restoreContainerRestart(podmanClient, row);
   const routingHash = await expectedRoutingHash(worker.id);
   if (current.length) db.update(containers).set({ drainConfigHash: routingHash })
@@ -1931,6 +1959,7 @@ async function rollbackWithClient(
         }
         : undefined;
       revertRetainedGenerationCutover(worker.id, app.id, app.desiredStatus, current, retained, originalConfiguration, deploymentId);
+      await handoff.restore(podmanClient);
       for (const row of current) {
         if ((row.desiredStatus ?? app.desiredStatus) === 'running') await restoreContainerRestart(podmanClient, row);
       }
@@ -1951,7 +1980,7 @@ async function rollbackWithClient(
         // Retained in turn, so rolling forward again is also fast.
         for (const row of current) {
           try {
-            await podmanClient.stopContainer(row.containerId);
+            if (!handoff.stopped.has(row.containerId)) await podmanClient.stopContainer(row.containerId);
             await db
               .update(containers)
               // Podman's vocabulary — see the retention path in the deploy above.

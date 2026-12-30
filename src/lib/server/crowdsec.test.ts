@@ -19,6 +19,7 @@ import {
   isRestartSymptom,
   openCrowdsec,
   parseAppsecAlerts,
+  readRecentAlerts,
   parseBanHistory,
   parseDecisions,
 } from './crowdsec';
@@ -914,5 +915,29 @@ describe('parseAppsecAlerts', () => {
         ['other.example.com', [942100]],
       ]);
     });
+  });
+});
+
+describe('recent local WAF history', () => {
+  test('bounds the query and retries a partial JSON response', async () => {
+    let calls = 0;
+    const result = await readRecentAlerts(async (cmd) => {
+      expect(cmd).toEqual(['cscli', 'alerts', 'list', '--limit', '200', '-o', 'json']);
+      return { stdout: ++calls === 1 ? '[' : JSON.stringify([APPSEC_ALERT]), stderr: '', exitCode: 0 };
+    });
+    expect(result.rows).toHaveLength(1);
+    expect(result.error).toBe('');
+    expect(calls).toBe(2);
+  });
+
+  test('distinguishes no matches from unreadable history without disclosing output', async () => {
+    const read = (stdout: string, exitCode = 0, truncated = false) =>
+      readRecentAlerts(async () => ({ stdout, exitCode, truncated, stderr: 'private' }));
+    expect((await read('null')).error).toBe('');
+    expect((await read('[]')).error).toBe('');
+    for (const result of [await read(''), await read('private'), await read('[]', 1), await read('[]', 0, true)]) {
+      expect(result.error).toBeTruthy();
+      expect(result.error).not.toContain('private');
+    }
   });
 });

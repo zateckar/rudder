@@ -450,6 +450,14 @@ mode) deploys are additive instead:
 A failure in step 1 or 2 removes the partial generation and leaves the previous
 one serving. The deploy reports the failure without an outage.
 
+**Shared writable storage.** During a deploy, automatic image update or instant
+rollback, Rudder stops containers that write to the same named volume or bind
+source as the replacement before starting it. This releases database locks and
+briefly interrupts those services. If verification fails, Rudder stops the
+replacement and restarts the previous active writers. Container rollback cannot
+undo data migrations. Read-only mounts and temporary filesystems do not require
+this pause.
+
 **Rollback.** Set **Keep previous version** on an application to leave the
 superseded containers stopped but present for N minutes. While that window is
 open, the deployment history marks that version *Rollback (instant)* and

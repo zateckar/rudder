@@ -12,7 +12,7 @@ import {
   groupAppsecBySource,
   isRestartSymptom,
   openCrowdsec,
-  parseAppsecAlerts,
+  readRecentAlerts,
   parseBanHistory,
   type AppsecSourceGroup,
   type CrowdsecDecision,
@@ -93,24 +93,12 @@ export const GET: RequestHandler = route(async (event) => {
       // blanked both, which is exactly what happened when a restart cut the
       // second command: the matches had already been read and were discarded.
       try {
-        const { stdout, exitCode } = await session.exec([
-          'cscli', 'alerts', 'list', '-a', '--limit', '200', '-o', 'json',
-        ]);
-
-        const rows = parseAppsecAlerts(stdout, exitCode);
-        if (rows === null) {
-          // Distinct from "nothing matched". Saying "all clear" without an answer
-          // is the mistake this whole area has already made once.
-          error = 'Could not read WAF matches from CrowdSec on this worker.';
-        } else {
-          sources = groupAppsecBySource(rows, hosts);
+        const alerts = await readRecentAlerts(session.exec);
+        error = alerts.error;
+        if (!error) {
+          sources = groupAppsecBySource(alerts.rows, hosts);
+          banHistory = parseBanHistory(alerts.stdout, 0) ?? {};
         }
-
-        // Bans that have already lapsed, from the same output. Without them a
-        // source with four hundred requests and no live ban reads as "the WAF did
-        // nothing", when what actually happened is that it was banned hours ago
-        // and the ban ran out.
-        banHistory = parseBanHistory(stdout, exitCode) ?? {};
       } catch (err) {
         error = crowdsecReadError(err);
         restarting ||= isRestartSymptom(err);

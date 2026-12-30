@@ -368,7 +368,7 @@ function nativeRuleId(name: string): number | null {
 }
 
 /**
- * AppSec alerts from `cscli alerts list -a -o json`, or null for no answer.
+ * AppSec alerts from `cscli alerts list -o json`, or null for no answer.
  *
  * **CrowdSec emits two different shapes for these and both are common.** The
  * first version of this handled only one, and dropped the other silently:
@@ -725,11 +725,40 @@ const MISSING_WAIT_MS = 3_000;
 
 /** What `cscli` returned. The shape `decisionsFromExec` reads. */
 export interface CscliResult {
+  truncated?: boolean;
   stdout: string;
   stderr: string;
   exitCode: number;
   exitCodeKnown?: boolean;
   exitCodeError?: string | null;
+}
+
+/**
+ * On Delta, --all overrides --limit and includes the Central API feed.
+ * Request recent local alerts only. Retry an incomplete read once, keeping
+ * the same history window and never exposing raw worker output to teams.
+ */
+export async function readRecentAlerts(exec: (cmd: string[]) => Promise<CscliResult>) {
+  let error = '';
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const result = await exec(['cscli', 'alerts', 'list', '--limit', '200', '-o', 'json']);
+    if (result.truncated) {
+      error = 'CrowdSec alert history exceeded the worker output limit.';
+      break;
+    }
+    if (result.exitCode !== 0) {
+      error = `CrowdSec could not list WAF alerts (exit code ${result.exitCode}).`;
+      continue;
+    }
+    if (!result.stdout.trim()) {
+      error = 'CrowdSec returned no response to the WAF alert query.';
+      continue;
+    }
+    const rows = parseAppsecAlerts(result.stdout, 0);
+    if (rows !== null) return { rows, stdout: result.stdout, error: '' };
+    error = 'CrowdSec returned an incomplete or invalid WAF alert list.';
+  }
+  return { rows: [], stdout: '', error };
 }
 
 /** The part of the Podman client this module needs. */
