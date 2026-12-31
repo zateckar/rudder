@@ -28,12 +28,8 @@ describe('normalizeVolumeUsage', () => {
     expect(normalizeVolumeUsage(LIBPOD)[0].UsageData.Size).toBe(4096);
   });
 
-  test('a missing size is zero rather than undefined', () => {
-    // Callers sum these; an undefined would turn one unmeasured volume into NaN
-    // for the whole worker.
-    expect(normalizeVolumeUsage([{ Name: 'x' }])).toEqual([
-      { Name: 'x', UsageData: { Size: 0 } },
-    ]);
+  test('unmeasured storage cannot prove an empty but healthy volume', () => {
+    expect(normalizeVolumeUsage([{ Name: 'x' }, { Name: 'y', Size: -1 }, { Name: 'z', Size: '0' }])).toEqual([]);
   });
 
   test('a response with no volume section is an empty list, not a throw', () => {

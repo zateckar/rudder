@@ -30,6 +30,8 @@ export interface LockOptions {
   operation: string;
   holder?: string;
   ttlMs?: number;
+  /** Startup and periodic policy sync own the retry path. */
+  recoverTransfers?: boolean;
 }
 
 export async function withLock<T>(
@@ -59,6 +61,10 @@ export async function withLock<T>(
   mutationEpochs.set(key, (mutationEpochs.get(key) ?? 0) + 1);
 
   try {
+    if (key.startsWith('deploy:worker:')) {
+      const { checkWorkerTransfers } = await import('./writer-recovery');
+      await checkWorkerTransfers(key.slice('deploy:worker:'.length), !!options.recoverTransfers);
+    }
     return await fn();
   } finally {
     const current = locks.get(key);

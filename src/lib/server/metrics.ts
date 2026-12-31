@@ -1,3 +1,4 @@
+import { damagedVolume } from './resource-lifecycle';
 /**
  * Background metrics collection.
  *
@@ -85,6 +86,7 @@ interface WorkerSweep {
   mutationEpoch: number;
   sysInfo: any;
   systemDf: any;
+  damagedVolume?: string | null;
   /** Rows whose recorded status disagrees with Podman, keyed by the new status. */
   statusFixes: Map<string, ObservedRowIdentity[]>;
   containerMetrics: MetricValues[];
@@ -151,7 +153,10 @@ export async function sweepWorker(worker: Worker, rows: readonly ContainerRow[],
     // should still report its container states.
     sweep.podmanCalls += 2;
     try { sweep.sysInfo = await client.info(); } catch (e) { console.error(`[metrics] info() failed for ${worker.name}:`, (e as any).message || e); }
-    try { sweep.systemDf = await client.systemDf(); } catch (e) { console.error(`[metrics] systemDf() failed for ${worker.name}:`, (e as any).message || e); }
+    try { sweep.systemDf = await client.systemDf(); sweep.damagedVolume = null; } catch (e) {
+      sweep.damagedVolume = damagedVolume(e);
+      console.error(`[metrics] systemDf() failed for ${worker.name}:`, (e as any).message || e);
+    }
 
     try {
       sweep.podmanCalls += 1;
@@ -563,7 +568,7 @@ async function collectFleet(): Promise<Map<string, ObservedSnapshot>> {
     // reconcile against an empty set, which would report every one of its
     // containers as missing.
     if (sweep.observedIsReal && workerSnapshotIsCurrent(sweep.worker.id, sweep.mutationEpoch)) {
-      observedByWorker.set(sweep.worker.id, { containers: sweep.observed, mutationEpoch: sweep.mutationEpoch });
+      observedByWorker.set(sweep.worker.id, { containers: sweep.observed, mutationEpoch: sweep.mutationEpoch, damagedVolume: sweep.damagedVolume });
     }
     return { workerId: worker.id, sweepMs, podmanCalls: sweep.podmanCalls, observedAt: sweep.observedAt };
   });

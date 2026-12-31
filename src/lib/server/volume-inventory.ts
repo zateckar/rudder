@@ -1,3 +1,5 @@
+import { storageEvidence, damagedVolume } from './resource-lifecycle';
+import { AuthorizationError } from './auth';
 import { env } from './env';
 import type { PodmanClient, PodmanVolume } from './podman';
 import { HELPER_ROLE, MANAGED_LABEL, ROLE_LABEL, APP_ID_LABEL } from './reconcile';
@@ -23,7 +25,49 @@ for name do
   fi
 done`;
 
-async function measure(client: Reader, volumes: PodmanVolume[], usage: Map<string, number>, broken: Set<string>) {
+// Existence checks must not traverse a large data set or mount it by name.
+const PROBE = `
+[ -r /store ] && [ -x /store ] || exit 1
+for name do
+  dir="/store/$name"
+  if [ -L "$dir" ] || [ -L "$dir/_data" ]; then continue; fi
+  if [ -d "$dir" ] && [ ! -x "$dir" ]; then continue; fi
+  if [ -d "$dir/_data" ]; then echo "$name 0"; else echo "$name missing"; fi
+done`;
+
+/** No source is mounted by name during preflight. If accounting fails because
+ * of another broken disk, check just the requested paths in the read-only store. */
+export async function verifyStorage(client: Reader, requested: Set<string>, required = requested) {
+  if (!requested.size) return;
+  const listed = (await client.listVolumes()).filter(v => requested.has(v.name));
+  const present = new Set(listed.map(v => v.name));
+  const broken = new Set<string>();
+  const verified = new Map<string, number>();
+  if (listed.length) {
+    try {
+      for (const [name, size] of await client.volumeUsage()) {
+        if (Number.isFinite(size) && size >= 0) verified.set(name, size);
+      }
+    } catch (error) {
+      const bad = damagedVolume(error);
+      if (bad) broken.add(bad);
+    }
+    const unresolved = listed.filter(v => !verified.has(v.name) && !broken.has(v.name));
+    if (unresolved.length) {
+      try { await measure(client, unresolved, verified, broken, true); }
+      catch { /* No positive evidence. Fail closed below. */ }
+    }
+  }
+  for (const name of requested) {
+    const evidence = storageEvidence(required.has(name), present.has(name),
+      broken.has(name) ? false : verified.has(name) ? true : null);
+    if (evidence === 'available' || evidence === 'new') continue;
+    throw new AuthorizationError(`Volume "${name}" is ${evidence}. Verify its data before starting a replacement.`,
+      evidence === 'unknown' ? 502 : 409);
+  }
+}
+
+async function measure(client: Reader, volumes: PodmanVolume[], usage: Map<string, number>, broken: Set<string>, probe = false) {
   const local = new Set(volumes.filter(v => /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(v.name)
     && v.mountpoint === `${ROOT}/${v.name}/_data`).map(v => v.name));
   if (!local.size) return;
@@ -31,7 +75,7 @@ async function measure(client: Reader, volumes: PodmanVolume[], usage: Map<strin
     name: `rudder-volhelper-${crypto.randomUUID().slice(0, 12)}`,
     image: env.VOLUME_TOOL_IMAGE, networkMode: 'none', restartPolicy: 'no',
     binds: [`${ROOT}:/store:ro`],
-    entrypoint: ['sh', '-c'], command: [MEASURE, 'measure', ...local],
+    entrypoint: ['sh', '-c'], command: [probe ? PROBE : MEASURE, 'measure', ...local],
     labels: { [MANAGED_LABEL]: 'true', [ROLE_LABEL]: HELPER_ROLE },
   });
   try {

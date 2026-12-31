@@ -91,7 +91,7 @@ beforeAll(async () => {
       const id = inspect[1];
       return Response.json({ Id: id, Name: '/runtime-intent', State: { Running: runtime.get(id) === 'running' },
         Config: { Image: 'nginx:1.27', Env: [], Labels: {} },
-        HostConfig: { RestartPolicy: { Name: 'always' } },
+        Mounts: [], HostConfig: { RestartPolicy: { Name: 'always' } },
       });
     }
     const helperCall = /^\/containers\/(helper\d+)(?:\/(start|wait))?$/.exec(path);

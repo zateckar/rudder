@@ -1351,6 +1351,18 @@
     {/snippet}
   </PageHeader>
 
+  {#if data.recoveringWriters}
+    <div class="provision-warning" role="alert">
+      <strong>Storage handoff interrupted.</strong>
+      <p>Worker changes are blocked while Rudder verifies which containers can safely resume.</p>
+    </div>
+  {/if}
+  {#each data.damagedVolumes as name}
+    <div class="provision-warning" role="alert">
+      <strong>Missing volume directory for <code>{name}</code>.</strong>
+      <p>Podman reported missing storage. Check the worker filesystem and backups before repair.</p>
+    </div>
+  {/each}
   {#if provisionWarning}
     <div class="provision-warning" role="alert">
       <strong>Routing configuration was not fetched.</strong>

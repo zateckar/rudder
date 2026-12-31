@@ -32,7 +32,9 @@ import {
 } from '#lib/server/k8s/mapper.ts';
 import { db } from '#lib/db/index.ts';
 import { applications, containers, deployments, workers } from '#lib/db/schema.ts';
-import { desc, eq } from 'drizzle-orm';
+import { LockError, withLock, workerDeployLock } from '#lib/server/locks.ts';
+import { withPodman } from '#lib/server/podman-client.ts';
+import { and, desc, eq, sql } from 'drizzle-orm';
 import { getRestPodmanClient } from '#lib/server/podman-client.ts';
 
 // ── GET ────────────────────────────────────────────────────────
@@ -161,25 +163,31 @@ export async function DELETE({
     const result = await findPodInNamespace(team.id, team.slug, m.pod);
     if (!result) return k8sError(404, `pods "${m.pod}" not found`);
 
-    // Remove via Podman (best-effort)
-    if (result.container.workerId) {
-      const worker = await db
-        .select()
-        .from(workers)
-        .where(eq(workers.id, result.container.workerId))
-        .get();
-      if (worker) {
-        try {
-          const client = getRestPodmanClient(worker);
-          await client.removeContainer(result.container.containerId, true);
-          client.destroy();
-        } catch {
-          /* best-effort */
-        }
-      }
+    const target = result.container;
+    const workerId = target.workerId;
+    if (!workerId) return k8sError(409, 'Pod has no assigned worker');
+    try {
+      const removed = await withLock(workerDeployLock(workerId), { operation: 'delete pod' }, async () => {
+        const current = await findPodInNamespace(team.id, team.slug, m!.pod);
+        const worker = db.select().from(workers).where(eq(workers.id, workerId)).get();
+        if (!worker?.podmanApiUrl || current?.container.id !== target.id ||
+            current.container.workerId !== workerId || current.container.containerId !== target.containerId ||
+            current.container.applicationId !== target.applicationId) return false;
+        await withPodman(worker, client => client.ensureContainerRemoved(target.containerId, true));
+        return db.transaction(tx => {
+          const deleted = tx.delete(containers).where(and(eq(containers.id, target.id),
+            eq(containers.workerId, workerId), eq(containers.containerId, target.containerId))).returning().get();
+          if (!deleted) return false;
+          tx.update(workers).set({ routingRevision: sql`${workers.routingRevision} + 1`, configAppliedHash: null })
+            .where(eq(workers.id, workerId)).run();
+          return true;
+        });
+      });
+      if (!removed) return k8sError(409, 'Pod or worker changed. Refresh before retrying.');
+    } catch (error) {
+      if (error instanceof LockError) return k8sError(409, 'Worker busy. Retry later.');
+      return k8sError(502, 'Pod removal could not be confirmed. Retry when the worker is reachable.');
     }
-
-    await db.delete(containers).where(eq(containers.id, result.container.id));
 
     return k8sJson({
       kind: 'Status',

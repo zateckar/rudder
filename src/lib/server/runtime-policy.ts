@@ -139,7 +139,7 @@ async function adoptOutOfBandStop(
 export async function synchronizeWorkerRuntimePolicies(workerId: string, now: number = Date.now()): Promise<{
   synchronized: number; adoptedStops: number; failures: { containerId: string; message: string }[];
 }> {
-  return withLock(workerDeployLock(workerId), { operation: 'synchronize runtime policies', holder: crypto.randomUUID() }, async () => {
+  return withLock(workerDeployLock(workerId), { operation: 'synchronize runtime policies', recoverTransfers: true, holder: crypto.randomUUID() }, async () => {
     const worker = db.select().from(workers).where(eq(workers.id, workerId)).get();
     const result = { synchronized: 0, adoptedStops: 0, failures: [] as { containerId: string; message: string }[] };
     if (!worker) return result;
@@ -155,6 +155,12 @@ export async function synchronizeWorkerRuntimePolicies(workerId: string, now: nu
     await withPodman(worker, async (client) => {
       await rememberVolumeMounts(client, workerId, rows);
       for (const { container, app } of rows) {
+        if (container.status === 'missing') {
+          const key = `${workerId}:${container.containerId}`;
+          persisted.delete(key);
+          outOfBandStops.delete(key);
+          continue;
+        }
         const wanted = container.desiredStatus ?? app?.desiredStatus ?? 'running';
         // `status` is the last sweep's reading, so a running container costs no request.
         if (container.state !== 'active' || wanted !== 'running' || container.status === 'running') {
@@ -171,6 +177,7 @@ export async function synchronizeWorkerRuntimePolicies(workerId: string, now: nu
         }
       }
       for (const { container, app } of rows) {
+        if (container.status === 'missing') continue;
         try {
           if (container.state !== 'active' || (container.desiredStatus ?? app?.desiredStatus ?? 'running') === 'stopped') {
             await suppressContainerRestart(client, container);

@@ -2,13 +2,19 @@
 
 The eight lifecycle failures identified by the original models now have implementation fixes and machine-checked safety properties for their repaired policies. Original counterexamples remain as historical regression witnesses: they describe the previous transitions, not the repaired implementation.
 
-Verified with Lean **4.34.1** on 2026-09-30:
+Run with Lean **4.34.1**.
 
 ```powershell
 bun run verify:lifecycle
 ```
 
-The command checks [Lifecycle.lean](Lifecycle.lean), rejects proof placeholders and warnings, and audits every theorem's dependencies. All **52 theorem declarations** pass: 27 original properties/witnesses and 25 properties in `Rudder.Repaired`. It uses an existing pinned Lean installation, optionally selected with `LEAN_BIN`; it does not install software or change global settings. [lean-toolchain](lean-toolchain) pins the version. No Mathlib or downloaded libraries are required.
+The command checks [Lifecycle.lean](Lifecycle.lean), rejects proof placeholders and warnings, and audits every theorem's dependencies. The audit covers **59 theorem declarations** including 27 original properties and witnesses, 25 in `Rudder.Repaired` and 7 in `Rudder.Storage`. It uses an existing pinned Lean installation, optionally selected with `LEAN_BIN`; it does not install software or change global settings. [lean-toolchain](lean-toolchain) pins the version. No Mathlib or downloaded libraries are required.
+
+## Storage and recovery
+
+See the [baseline inventory](lifecycle-inventory.md), [source index](lifecycle-sources.md) and [verification record](lifecycle-verification.md).
+
+The writer model assumes one conflicting pair, accurate observations and serialized effects. Every finite trace from an exclusive state preserves exclusivity. A committed transfer forbids predecessor resumption. A stopped intent forbids resumption. The recovery theorem assumes successful exclusion of the candidate. A timeout preserves the last modeled state. The fault tests separately exercise lost replies on both sides of each effect. The storage and deletion theorems check the decision rules given evidence. They assume the evidence is classified correctly.
 
 ## State inventory
 
@@ -28,7 +34,7 @@ Application state is a product of independent dimensions:
 | Routing | Desired content, one worker fetch/install pipeline, installed content, full hash ACK; routing revision rejects obsolete snapshot ACKs |
 | Retention | Dedicated `containers.retainedAt`; observation does not extend retention |
 | Worker boot intent | Durable marker by full Podman ID: running/stopped; managed containers without a running marker are excluded from replay |
-| Reconciliation result | Clean, missing, stale, unhealthy, unexpected running, orphan, foreign, retained, unreaped; parse error separately |
+| Reconciliation result | Clean, missing, stale, unhealthy, unexpected running, orphan, foreign, retained, unreaped, storage-damaged, recovery-required and separate parse errors |
 
 An active generation can be intentionally stopped; a draining generation can run during grace. Running against stopped intent is a failed stop or unexpected restart, never permission to start it.
 

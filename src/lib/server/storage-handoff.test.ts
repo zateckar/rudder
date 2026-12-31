@@ -20,7 +20,7 @@ function runtime() {
     calls, live,
     async getContainer(id: string) {
       return {
-        State: { Running: live.has(id) },
+        Id: id, State: { Running: live.has(id), Status: live.has(id) ? 'running' : 'exited' },
         Mounts: [{ Type: 'volume', Name: id === 'other' ? 'logs' : 'data', RW: id !== 'reader' }],
       } as ContainerInspect;
     },

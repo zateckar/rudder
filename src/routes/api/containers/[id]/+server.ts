@@ -4,7 +4,6 @@ import { db } from '#lib/db/index.ts';
 import { containers, workers } from '#lib/db/schema.ts';
 import { eq, sql } from 'drizzle-orm';
 import { withPodman } from '#lib/server/podman-client.ts';
-import { isAbsent } from '#lib/server/deploy.ts';
 import { requireContainer, route } from '#lib/server/auth.ts';
 import { parseJsonBody, schemas } from '#lib/server/validation.ts';
 import { redactContainerInspect } from '#lib/server/redact.ts';
@@ -95,6 +94,7 @@ export const PATCH: RequestHandler = route(async (event) => {
       // this lock, including the new Podman id if recreation just replaced it.
       const container = await db.select().from(containers).where(eq(containers.id, rowId)).get();
       if (!container) return json({ error: 'Container not found' }, { status: 404 });
+      if (container.workerId !== worker.id) return json({ error: 'Worker assignment changed.' }, { status: 409 });
       if (container.state !== 'active' && (action === 'start' || action === 'restart')) {
         return json({ error: 'This container belongs to a non-active generation. Use rollback or deploy to activate it.' }, { status: 409 });
       }
@@ -107,31 +107,16 @@ export const PATCH: RequestHandler = route(async (event) => {
         });
       }
 
-      try {
-        await withPodman(worker, async (client) => {
-          if (action === 'stop' || action === 'remove' || container.state !== 'active') {
-            try { await suppressContainerRestart(client, container); }
-            catch (error) {
-              if (action !== 'remove' || !(error instanceof PodmanApiError) || error.status !== 404) throw error;
-            }
+      await withPodman(worker, async (client) => {
+        if (action === 'stop' || action === 'remove' || container.state !== 'active') {
+          try { await suppressContainerRestart(client, container); }
+          catch (error) {
+            if (action !== 'remove' || !(error instanceof PodmanApiError) || !error.isMissingContainer()) throw error;
           }
-          else await restoreContainerRestart(client, container);
-          await operation.run(client, container.containerId);
-        });
-      } catch (e: unknown) {
-        // Removing the record of a container the worker does not have is allowed to
-        // succeed even if the Podman call fails. `missing` is written only after a
-        // container listing that succeeded and did not include this id, so it is
-        // better evidence than this one delete's error — and without the exception
-        // an operator has no way at all to clear such a row, since the automatic
-        // sweep is failing on it for the same reason.
-        if (action !== 'remove' || !isAbsent(container.status)) throw e;
-        console.warn(
-          `[containers] Clearing the record for ${container.name}, which the last container ` +
-            `listing did not contain, despite the delete failing:`,
-          (e as any)?.message ?? e,
-        );
-      }
+        }
+        else await restoreContainerRestart(client, container);
+        await operation.run(client, container.containerId);
+      });
       await operation.record(container.id);
 
       return json({ success: true, action });

@@ -572,6 +572,15 @@ describe('diff', () => {
     expect(diff({ ...base, rows, observed }).drift.map((d) => d.kind)).toEqual(['missing']);
   });
 
+  test('a pending candidate never satisfies the active generation', () => {
+    const base = healthy();
+    const candidate = { ...base.rows[0], state: 'pending' as const };
+    const active = { ...base.rows[0], id: 'prior', containerId: 'gone' };
+    for (const rows of [[candidate], [candidate, active], [active, candidate]]) {
+      expect(diff({ ...base, rows }).drift.map(d => d.kind)).toEqual(['missing']);
+    }
+  });
+
   test('a container removed by hand is missing', () => {
     const base = healthy();
     const result = diff({ ...base, observed: [] });

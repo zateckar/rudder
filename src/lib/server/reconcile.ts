@@ -50,6 +50,7 @@ import {
   teams,
   volumes,
   workers,
+  writerTransfers,
 } from '#lib/db/schema.ts';
 import { eq, isNull } from 'drizzle-orm';
 import type { Container, PodmanClient } from './podman';
@@ -417,6 +418,8 @@ export type DriftKind =
   | 'orphan'
   | 'foreign'
   | 'retained'
+  | 'storage-damaged'
+  | 'recovery-required'
   | 'unreaped';
 
 export interface DriftEntry {
@@ -522,7 +525,7 @@ export function diff(input: DiffInput): DiffResult {
     // superseded generation being retained for a fast rollback: present on the
     // worker by design, and absent from intent by design.
     const live = rows.filter(
-      (r) => r.applicationId === app.appId && (r.state === 'active' || r.state === 'pending'),
+      (r) => r.applicationId === app.appId && r.state === 'active',
     );
     const claimed = new Set<string>();
 
@@ -610,7 +613,7 @@ export function diff(input: DiffInput): DiffResult {
   //
   // A `draining` row used to be invisible here, and invisible in a way no single
   // reading of the code revealed: excluded from the loop above, which only
-  // matches `active` and `pending` rows against intent, *and* excluded from the
+  // matches active rows against intent, *and* excluded from the
   // loop below, which skips anything that has a row at all. So the one state
   // whose whole purpose is to be temporary was the one state nothing could ever
   // report as having outstayed its welcome. A generation left behind by a failed
@@ -828,6 +831,7 @@ export interface ReconcileOptions {
   observed?: readonly ObservedContainer[];
   /** Epoch captured before the supplied list was read. Unversioned lists are unsafe. */
   observedEpoch?: number;
+  damagedVolume?: string | null;
 
   /**
    * Whether this pass may correct what it finds.
@@ -849,6 +853,7 @@ export interface ReconcileOptions {
 }
 
 export interface ObservedSnapshot {
+  damagedVolume?: string | null;
   containers: readonly ObservedContainer[];
   mutationEpoch: number;
 }
@@ -965,14 +970,40 @@ export async function reconcileWorker(
     now: ranAt,
   });
 
+  // Storage and transfer evidence is worker-scoped. Do not disclose other
+  // tenants' paths, container IDs or volume names in an application's report.
+  // A containers-only pass cannot clear previously observed disk damage.
+  // Only successful accounting (null) can withdraw that evidence.
+  if (options.damagedVolume === undefined) {
+    const prior = db.select().from(reconcileReports).where(eq(reconcileReports.workerId, worker.id)).get();
+    if (prior) {
+      try {
+        const saved: DriftEntry[] = JSON.parse(prior.findings);
+        drift.push(...saved.filter(entry => entry.kind === 'storage-damaged' && entry.appId === null));
+      } catch {
+        console.warn('[reconcile] Could not read previous worker storage findings');
+      }
+    }
+  }
+  if (options.damagedVolume) drift.push({
+    kind: 'storage-damaged', appId: null, appName: null, name: options.damagedVolume,
+    detail: 'Podman reports a missing volume data directory. Inspect the worker storage before repair.',
+  });
+  const pending = db.select().from(writerTransfers).where(eq(writerTransfers.workerId, worker.id)).get();
+  if (pending) drift.push({
+    kind: 'recovery-required', appId: null, appName: null, name: worker.name,
+    detail: 'Interrupted storage transfer awaiting verified writer recovery.',
+  });
+
+  const damaged = drift.some(entry => entry.kind === 'storage-damaged');
   const report: ReconcileReport = {
     workerId: worker.id,
     workerName: worker.name,
     ranAt,
     drift,
     errors,
-    clean: clean && errors.length === 0,
-    correctable: autoCorrectable(drift),
+    clean: clean && errors.length === 0 && !damaged && !pending,
+    correctable: pending || damaged ? [] : autoCorrectable(drift),
   };
 
   if (options.apply) {
@@ -1085,6 +1116,8 @@ export function summarize(findings: readonly DriftEntry[]): string {
     'stale',
     'unhealthy',
     'unexpected-running',
+    'storage-damaged',
+    'recovery-required',
     'unreaped',
     'orphan',
     'retained',
@@ -1128,6 +1161,7 @@ export async function reconcileAllWorkers(
       const report = await reconcileWorker(worker, {
         ...options,
         observed: options.observedByWorker?.get(worker.id)?.containers ?? options.observed,
+        damagedVolume: options.observedByWorker?.has(worker.id) ? options.observedByWorker.get(worker.id)?.damagedVolume : options.damagedVolume,
         observedEpoch: options.observedByWorker?.get(worker.id)?.mutationEpoch ?? options.observedEpoch,
       });
       reports.push(report);

@@ -3,7 +3,7 @@
  */
 import { db } from '#lib/db/index.ts';
 import { applications, workers, containers, teams, volumes, secrets, deployments, auditLogs } from '#lib/db/schema.ts';
-import { and, eq, inArray, or, desc } from 'drizzle-orm';
+import { and, eq, inArray, isNotNull, or, desc } from 'drizzle-orm';
 import { getRestPodmanClient } from '#lib/server/podman-client.ts';
 import type { ContainerInspect } from '#lib/server/podman.ts';
 import type { ReportOperationProgress } from '#lib/application-operations.ts';
@@ -19,9 +19,10 @@ import { decrypt } from '#lib/server/encryption.ts';
 import { ensureAppNetwork, teardownAppNetwork } from '#lib/server/networks.ts';
 import { env } from '#lib/server/env.ts';
 import { MountPolicyError, realizeMounts, type MountIntent } from '#lib/server/mounts.ts';
+import { transferJournal } from './writer-recovery';
 import { StorageHandoff, writableSources, writableBinds } from './storage-handoff';
-import { verifyDetachedVolumes } from './volume-inventory';
-import { assertDeploymentVolumeAccess, rememberVolumeMounts } from './deployment-volumes';
+import { verifyDetachedVolumes, verifyStorage } from './volume-inventory';
+import { assertDeploymentVolumeAccess, rememberVolumeMounts, namedVolumeMounts } from './deployment-volumes';
 import { AuthorizationError } from './auth';
 // Deploys are serialized per worker; see `workerDeployLock`.
 import { LockError, withLock, workerDeployLock } from '#lib/server/locks.ts';
@@ -471,25 +472,9 @@ async function reapContainers(
     try {
       await client.ensureContainerRemoved(row.containerId, true);
     } catch (e: any) {
-      // One exception to "a failed removal keeps the row": a row the fleet sweep
-      // has already recorded as `missing`. That word is only ever written after
-      // a *successful* full container listing that did not contain this id — a
-      // listing that fails sets `observedIsReal` false and writes nothing — so
-      // it is better evidence than whatever this one delete just returned.
-      //
-      // Without this, a Podman whose 404 wording `isMissingContainer` does not
-      // recognise puts the row straight back into the trap: unremovable by the
-      // sweep, and unremovable by the operator, because the manual endpoint
-      // fails the same way.
-      if (!isAbsent(row.status)) {
-        await recordReapFailure(row, e);
-        continue;
-      }
-      console.warn(
-        `[deploy] Removing the record for ${row.name}, which the last container listing ` +
-          `did not contain, despite the delete failing:`,
-        e?.message ?? e,
-      );
+      // Cached absence cannot confirm this request or release a port.
+      await recordReapFailure(row, e);
+      continue;
     }
     // Outside the try above on purpose: if this throws, the container is gone
     // and the row survives — exactly the state the 404 path now repairs, so the
@@ -932,6 +917,9 @@ async function deployApplication(
     .where(eq(containers.applicationId, app.id))
     .all();
 
+  if (existingContainers.some(row => row.workerId !== worker.id)) {
+    return { success: false, statusCode: 409, message: 'Container assignment changed. Verify the worker before deployment.' };
+  }
   const generation = nextGeneration(existingContainers.map((c) => c.generation));
   /** Only blue/green needs distinct names — see the module comment. */
   const nameFor = (base: string) => (blueGreen ? generationalName(base, generation) : base);
@@ -1016,6 +1004,8 @@ async function deployApplication(
   });
   if (!quota.allowed) return { success: false, message: quota.message ?? 'Team quota exceeded', statusCode: 403 };
   if (options.automaticImageUpdate) plan.notes.push('Automatically deployed after detecting a new image digest.');
+  const namedVolumes = new Set(plan.containers.flatMap(c =>
+    c.mounts.flatMap(m => m.kind === 'volume' ? [m.name] : [])));
   // Destroyed in the `finally`: an abandoned client keeps its agent's sockets open
   // for the life of the process, the same leak the deploy client below avoids.
   const volumeClient = getRestPodmanClient(worker);
@@ -1027,6 +1017,41 @@ async function deployApplication(
       } catch {
         throw new AuthorizationError('Could not verify detached volume storage. Inspect the worker before recovery.', 409);
       }
+    }
+    if (namedVolumes.size) {
+      const required = new Set(plan.containers.flatMap(c => c.mounts.flatMap(m =>
+        m.kind === 'volume' && m.shared ? [m.name] : [])));
+      // Track physical names separately from the editable application. Older
+      // history lacks that snapshot. Reconstruct it from the saved plan.
+      const history = db.select({ id: deployments.id, namedVolumes: deployments.namedVolumes })
+        .from(deployments).where(and(eq(deployments.applicationId, app.id),
+          or(isNotNull(deployments.cutoverAt), inArray(deployments.status, ['succeeded', 'rolled_back']))))
+        .orderBy(desc(deployments.version)).all();
+      for (const snapshot of history) {
+        if (snapshot.namedVolumes) {
+          for (const name of snapshot.namedVolumes) required.add(name);
+        } else {
+          try {
+            const previous = db.select().from(deployments).where(eq(deployments.id, snapshot.id)).get()!;
+            const prior = desiredState({
+              app: { ...app, manifest: previous.manifest, volumes: previous.volumes, environment: previous.environment },
+              worker, team, volumeRegistry: await resolveVolumeRegistry(previous.volumes),
+            });
+            for (const { planned } of prior.containers) {
+              for (const m of planned.mounts) if (m.kind === 'volume') required.add(m.name);
+            }
+          } catch {
+            // An unreadable historical definition cannot establish first use.
+            for (const name of namedVolumes) required.add(name);
+          }
+        }
+        if ([...namedVolumes].every(name => required.has(name))) break;
+      }
+      if (!history.length && existingContainers.length) {
+        for (const name of namedVolumes) required.add(name);
+      }
+      await verifyStorage(volumeClient, namedVolumes, required);
+      // Recheck ownership after the remote storage probes.
       const checked = await assertDeploymentVolumeAccess(app, worker, plan, volumeClient, originalConfiguration);
       if (checked.length !== detached.length || checked.some(v => !detached.some(d => v.name === d.name && v.createdAt === d.createdAt && v.mountpoint === d.mountpoint))) {
         throw new AuthorizationError('Detached volume inventory changed during verification. Retry the deployment.', 409);
@@ -1070,6 +1095,7 @@ async function deployApplication(
     id: deploymentId,
     applicationId: app.id,
     version: nextVersion,
+    namedVolumes: [...namedVolumes],
     manifest: app.manifest,
     environment: app.environment,
     volumes: app.volumes,
@@ -1103,9 +1129,10 @@ async function deployApplication(
   // and the failure path used to build a *second* client to discard the failed
   // generation with, leaking that one too.
   let podmanClient: PodmanRestClient | null = null;
-  const handoff = new StorageHandoff();
+  const handoff = new StorageHandoff(transferJournal(worker.id, app.id));
   let released = false;
   let cutoverCommitted = false;
+  let awaitingExclusion = false;
   let previousActive: Array<typeof containers.$inferSelect> = [];
 
   try {
@@ -1328,13 +1355,15 @@ async function deployApplication(
           const candidateRows = db.select().from(containers).where(inArray(containers.id, [...newRowIds])).all();
           for (const row of candidateRows) await suppressContainerRestart(podmanClient, row);
           revertGenerationCutover(worker.id, previousActive.map((c) => c.id), [...newRowIds], deploymentId, app.id, app.desiredStatus, rollback && originalConfiguration);
+          cutoverCommitted = false;
+          awaitingExclusion = true;
           await handoff.restore(podmanClient);
           for (const row of previousActive) {
             if ((row.desiredStatus ?? app.desiredStatus) === 'running') await restoreContainerRestart(podmanClient, row);
           }
           const revertedHash = await expectedRoutingHash(worker.id);
           const safeToDiscard = await waitForRoutingAcknowledgement(worker.id, revertedHash);
-          cutoverCommitted = !safeToDiscard;
+          awaitingExclusion = !safeToDiscard;
           if (safeToDiscard) {
             await sleep(DRAIN_GRACE_MS);
             await discardGeneration(podmanClient, createdContainers);
@@ -1346,6 +1375,7 @@ async function deployApplication(
             .where(eq(deployments.id, deploymentId));
           return { success: false, message, statusCode: 409, deploymentId };
         } else {
+          handoff.finish();
           // Traffic is on the new generation. The old containers are still
           // finishing whatever they had in flight when the routing changed —
           // Traefik does not drain connections, so this wait is what protects
@@ -1461,7 +1491,7 @@ async function deployApplication(
     // legacy path has already removed the previous generation, so tearing the
     // new one down would leave the application with nothing running at all,
     // where leaving the partial deploy in place at least keeps some of it up.
-    if (!cutoverCommitted && createdContainers.length > 0) {
+    if (!cutoverCommitted && !awaitingExclusion && createdContainers.length > 0) {
       try {
         // Reuse the client this deploy already has. Only build one if the
         // failure was `getRestPodmanClient` itself, in which case there is
@@ -1483,7 +1513,7 @@ async function deployApplication(
         .set({
           status: 'failed',
           errorMessage: cutoverCommitted
-            ? `The new generation was switched to and is serving, but the deploy did not finish: ${error.message}`
+            ? `Generation roles changed but routing or cleanup did not finish: ${error.message}`
             : error.message,
           failureLogs: capturedOutput,
           ...(cutoverCommitted ? { imageDigest: serializeDigestRecord(deployedDigests) } : {}),
@@ -1614,7 +1644,7 @@ export async function executeFastRollback(
         const deploymentId = crypto.randomUUID();
         db.insert(deployments).values({
           ...configuration, id: deploymentId, applicationId, version: (lastDeployment?.version ?? 0) + 1,
-          image: source.image, imageDigest: source.imageDigest, status: 'pending', deployedBy: userId, createdAt: new Date(),
+          namedVolumes: source.namedVolumes, image: source.image, imageDigest: source.imageDigest, status: 'pending', deployedBy: userId, createdAt: new Date(),
         }).run();
         reportProgress?.('preparing', deploymentId);
 
@@ -1695,6 +1725,9 @@ async function rollbackWithinLock(
     .where(and(eq(containers.applicationId, applicationId), eq(containers.state, 'active')))
     .all();
 
+  if ([...retained, ...current].some(row => row.workerId !== worker.id)) {
+    return { success: false, statusCode: 409, message: 'Container assignment changed. Verify the worker before rollback.' };
+  }
   const podmanClient = getRestPodmanClient(worker);
 
   // Split so the client is destroyed on every path: the body returns from
@@ -1747,15 +1780,20 @@ async function rollbackWithClient(
   const replicas = replicasOfRetainedGeneration(app, retained, configuration);
   const restored = replicas === undefined ? configuration : { ...configuration, replicas };
   const suppressed: typeof current = [];
-  const handoff = new StorageHandoff();
+  const handoff = new StorageHandoff(transferJournal(worker.id, app.id));
 
   try {
     reportProgress?.('starting');
     for (const row of retained) await suppressContainerRestart(podmanClient, row);
     const writers = new Set<string>();
+    const volumes = new Set<string>();
     for (const row of retained) {
-      for (const source of writableSources(await podmanClient.getContainer(row.containerId))) writers.add(source);
+      const inspect = await podmanClient.getContainer(row.containerId);
+      if (inspect.Id !== row.containerId) throw new Error('Rollback target identity changed');
+      for (const source of writableSources(inspect)) writers.add(source);
+      for (const name of namedVolumeMounts(inspect)) volumes.add(name);
     }
+    await verifyStorage(podmanClient, volumes);
     await handoff.release(podmanClient, current, writers);
     for (const row of retained) {
       await handoff.start(podmanClient, row.containerId);
@@ -1840,6 +1878,7 @@ async function rollbackWithClient(
         }
       }
     } else {
+      handoff.finish();
       reportProgress?.('draining');
       await sleep(DRAIN_GRACE_MS);
       if (retentionMs(app) > 0) {

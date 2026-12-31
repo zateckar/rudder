@@ -732,3 +732,85 @@ theorem retained_or_pending_prevents_boot_replay (app : Intent) (row : Row) (has
 #print axioms retained_or_pending_prevents_boot_replay
 end Repaired
 end Rudder
+
+namespace Rudder.Storage
+
+-- One conflicting generation pair, observed under exclusive worker ownership.
+-- Remote effects may happen even if no reply is received. A lost reply never
+-- advances the observation needed to allow a conflicting start.
+structure Writers where
+  oldLive : Bool
+  newLive : Bool
+  recorded : Bool
+  committed : Bool
+  deriving DecidableEq
+
+inductive Event where
+  | checkpoint | stopOld | startNew | commit | revert | stopNew
+  | resume (intent : Intent) | crash | timeout
+  deriving DecidableEq
+
+def step (s : Writers) : Event → Writers
+  | .checkpoint => { s with recorded := true }
+  | .stopOld => if s.recorded then { s with oldLive := false } else s
+  | .startNew => if s.recorded && !s.oldLive then { s with newLive := true } else s
+  | .commit => if s.newLive then { s with committed := true } else s
+  | .revert => { s with committed := false }
+  | .stopNew => if !s.committed then { s with newLive := false } else s
+  | .resume intent =>
+    if s.recorded && !s.committed && !s.newLive && intent == .running
+    then { s with oldLive := true } else s
+  | .crash | .timeout => s
+
+def exclusive (s : Writers) : Prop := s.oldLive = true → s.newLive = false
+
+theorem step_exclusive (s : Writers) (e : Event) (h : exclusive s) :
+    exclusive (step s e) := by
+  cases e <;> simp [step, exclusive] at * <;> first | exact h | split <;> simp_all
+
+theorem trace_exclusive (s : Writers) (events : List Event) (h : exclusive s) :
+    exclusive (events.foldl step s) := by
+  induction events generalizing s with
+  | nil => exact h
+  | cons e es ih => exact ih _ (step_exclusive s e h)
+
+theorem no_resume_after_commit (s : Writers) (h : s.committed = true) :
+    step s (.resume .running) = s := by simp [step, h]
+
+theorem stopped_never_resumed (s : Writers) : step s (.resume .stopped) = s := by
+  simp [step]
+
+theorem interrupted_transfer_recovers (s : Writers) (journal : s.recorded = true)
+    (prior : s.committed = false) :
+    ([Event.crash, .stopNew, .resume .running].foldl step s).oldLive = true ∧
+    ([Event.crash, .stopNew, .resume .running].foldl step s).newLive = false := by
+  simp [step, journal, prior]
+
+inductive Evidence where | newName | available | missing | damaged | unknown
+  deriving DecidableEq
+
+def permitMount (known : Bool) (e : Evidence) : Bool :=
+  e == .available || (!known && e == .newName)
+
+theorem known_data_requires_evidence (e : Evidence) (h : permitMount true e = true) :
+    e = .available := by cases e <;> simp_all [permitMount]
+
+inductive DeleteReply where | removed | absent | unknown
+  deriving DecidableEq
+
+def retainIdentity (_cachedMissing : Bool) (reply : DeleteReply) : Bool :=
+  match reply with
+  | .removed | .absent => false
+  | .unknown => true
+
+theorem absence_cache_cannot_authorize_delete (cached : Bool) :
+    retainIdentity cached .unknown = true := by rfl
+
+#print axioms step_exclusive
+#print axioms trace_exclusive
+#print axioms no_resume_after_commit
+#print axioms stopped_never_resumed
+#print axioms interrupted_transfer_recovers
+#print axioms known_data_requires_evidence
+#print axioms absence_cache_cannot_authorize_delete
+end Rudder.Storage

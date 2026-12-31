@@ -65,7 +65,7 @@ beforeAll(async () => {
     if (path.endsWith('/json') && path.startsWith('/containers/')) return Response.json({
       Id: path.split('/')[2], Name: '/quota', Config: { Image: 'nginx:latest', Labels: { 'rudder.managed': 'true' } },
       State: { Running: true, Health: { Status: 'healthy' }, Status: 'running', ExitCode: 0 },
-      HostConfig: { Memory: inspectedMemory, CpuQuota: 50_000, CpuPeriod: 100_000 },
+      Mounts: [], HostConfig: { Memory: inspectedMemory, CpuQuota: 50_000, CpuPeriod: 100_000 },
     });
     if (path.endsWith('/wait')) return Response.json({ StatusCode: 0 });
     if (path.endsWith('/logs')) return new Response('');

@@ -72,6 +72,30 @@ jobs:
           test -s "$DATABASE_URL"
           du -sk "$candidate/rudder"
 
+  verify-lifecycle:
+    name: Lifecycle proofs and isolated Podman
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.5.0'
+      - name: Check pinned Lean proofs and dependencies
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's|^leanprover/lean4:v||p' formal/lean-toolchain)
+          archive="lean-$version-linux.tar.zst"
+          curl -fLsS --retry 3 "https://github.com/leanprover/lean4/releases/download/v$version/$archive" -o "$RUNNER_TEMP/$archive"
+          echo "47bf4bbd78f70c2e9670598ab7124d92b6efb7330ff33e5fbb4030f6fd72e4e4  $RUNNER_TEMP/$archive" | sha256sum --check
+          tar --zstd -xf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP"
+          LEAN_BIN="$RUNNER_TEMP/lean-$version-linux/bin/lean" bun run verify:lifecycle
+      - name: Exercise conflicting writer generations on the disposable runner
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends podman
+          sudo env PATH="$PATH" RUDDER_ISOLATED_LIFECYCLE=1 bash scripts/lifecycle-podman.sh
+
   worker-runtime:
     name: Worker runtime (Go)
     runs-on: ubuntu-latest
@@ -112,7 +136,7 @@ jobs:
   build-and-push:
     name: Build & Push Docker Image
     runs-on: ubuntu-latest
-    needs: [lint-and-check, worker-runtime, crowdsec-learning-compatibility]
+    needs: [lint-and-check, worker-runtime, crowdsec-learning-compatibility, verify-lifecycle]
     permissions:
       contents: read
       packages: write

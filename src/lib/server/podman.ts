@@ -528,10 +528,11 @@ export interface VolumeDiskUsage {
  */
 export function normalizeVolumeUsage(raw: unknown): VolumeDiskUsage[] {
   if (!Array.isArray(raw)) return [];
-  return raw.map((v: any) => ({
-    Name: v?.VolumeName ?? v?.Name ?? '',
-    UsageData: { Size: v?.Size ?? v?.UsageData?.Size ?? 0 },
-  }));
+  return raw.flatMap((v: any) => {
+    const size = v?.Size ?? v?.UsageData?.Size;
+    if (!Number.isFinite(size) || size < 0) return [];
+    return [{ Name: v?.VolumeName ?? v?.Name ?? '', UsageData: { Size: size } }];
+  });
 }
 
 /** A normalised `system/df` response as a name → bytes map. */

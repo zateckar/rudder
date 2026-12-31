@@ -564,7 +564,19 @@ export const workerPings = sqliteTable('worker_pings', {
 ]);
 
 /** Deployment history -- tracks every deploy action for rollback */
+// One outstanding transfer per worker. No foreign-key cascade can silently
+// discard the only recovery evidence for a failed external operation.
+export const writerTransfers = sqliteTable('writer_transfers', {
+  workerId: text('worker_id').primaryKey(),
+  applicationId: text('application_id').notNull(),
+  previous: text('previous', { mode: 'json' }).$type<string[]>().notNull(),
+  candidates: text('candidates', { mode: 'json' }).$type<string[]>().notNull(),
+  createdAt: integer('created_at', { mode: 'timestamp' }).notNull(),
+});
+
 export const deployments = sqliteTable('deployments', {
+  // Physical names survive manifest edits and registry renames.
+  namedVolumes: text('named_volumes', { mode: 'json' }).$type<string[]>(),
   id: text('id').primaryKey(),
   applicationId: text('application_id').notNull().references(() => applications.id),
   version: integer('version').notNull(),

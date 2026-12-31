@@ -1,3 +1,5 @@
+import { namedVolumeMounts } from '#lib/server/deployment-volumes.ts';
+import { verifyStorage } from '#lib/server/volume-inventory.ts';
 import { json } from '@sveltejs/kit';
 import { db } from '#lib/db/index.ts';
 import { applications, containers, workers } from '#lib/db/schema.ts';
@@ -49,6 +51,9 @@ export const POST: RequestHandler = route(async (event) => {
       // A Stop may have completed while the request body was being read.
       const dbContainer = await db.select().from(containers).where(eq(containers.id, rowId)).get();
       if (!dbContainer) return json({ error: 'Container not found' }, { status: 404 });
+      if (dbContainer.workerId !== worker.id || dbContainer.state !== 'active') {
+        return json({ error: 'Worker or generation changed. Refresh before recreating.' }, { status: 409 });
+      }
       const app = dbContainer.applicationId
         ? await db.select({ desiredStatus: applications.desiredStatus, teamId: applications.teamId }).from(applications)
             .where(eq(applications.id, dbContainer.applicationId)).get()
@@ -59,6 +64,11 @@ export const POST: RequestHandler = route(async (event) => {
       const shouldStart = dbContainer.state === 'active' && (dbContainer.desiredStatus ?? app?.desiredStatus ?? 'running') === 'running';
       // Inspect current container to get config
       const inspectData = await podmanClient.getContainer(dbContainer.containerId);
+      if (inspectData.Id !== dbContainer.containerId ||
+          (!Array.isArray(inspectData.Mounts) && !Array.isArray(inspectData.HostConfig?.Binds))) {
+        return json({ error: 'Could not verify container identity and mounts.' }, { status: 409 });
+      }
+      await verifyStorage(podmanClient, namedVolumeMounts(inspectData));
       const oldConfig = inspectData.Config;
       const oldHostConfig = inspectData.HostConfig;
       const resourcePlan = {

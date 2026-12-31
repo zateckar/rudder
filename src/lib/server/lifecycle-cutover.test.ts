@@ -22,6 +22,7 @@ let refuseStart = false;
 let refuseRemove = false;
 const server = Bun.serve({ port: 0, async fetch(request) {
   const path = new URL(request.url).pathname;
+  if (path === '/v4.0.0/libpod/volumes/json' || path === '/containers/json') return Response.json([]);
   if (path === '/networks/create') return Response.json({ Id: 'test-network' });
   if (path === '/images/create') return new Response('{"status":"done"}\n');
   if (path.startsWith('/images/') && path.endsWith('/json')) return Response.json({ Id: 'sha256:test' });
@@ -285,6 +286,25 @@ test('a worker that has never fetched routes cannot replace a fixed-port app', a
 });
 
 describe('fixed host port redeploy removal', () => {
+  test('lost serving storage blocks replacement before removing the old generation', async () => {
+    const manifest = `services:
+  web:
+    image: nginx
+    ports: ["21000:80"]
+    volumes: ["db:/data"]
+volumes:
+  db: {}`;
+    db.update(applications).set({ manifest }).where(eq(applications.id, appId)).run();
+    db.update(deployments).set({ status: 'succeeded', manifest }).where(eq(deployments.id, deployId)).run();
+    await acknowledgeRoutes(workerId);
+    expect(await executeApplicationDeploy(appId)).toMatchObject({
+      statusCode: 409, message: expect.stringContaining('is missing'),
+    });
+    expect(row(oldId)).toBeDefined();
+    expect(removed).toEqual([]);
+    expect(started).toEqual([]);
+  });
+
   test('a previous container that cannot be removed keeps its row and nothing new is created', async () => {
     db.update(applications).set({ type: 'single', manifest: JSON.stringify({
       image: 'nginx', ports: [{ containerPort: '80', hostPort: '21000', protocol: 'tcp' }],

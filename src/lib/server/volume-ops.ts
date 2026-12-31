@@ -148,6 +148,8 @@ export async function backupVolume(
   };
 
   try {
+    // A named mount can silently provision an empty backup source.
+    await client.inspectVolume(volumeName);
     const created = await client.createContainer({
       name,
       image: env.VOLUME_TOOL_IMAGE,

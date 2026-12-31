@@ -108,7 +108,7 @@
   // corrected on its own: the pass is read-only, so anything shown here is
   // waiting on a person.
   interface Drift {
-    kind: 'missing' | 'stale' | 'unhealthy' | 'unexpected-running' | 'orphan' | 'foreign' | 'retained' | 'unreaped';
+    kind: import('#lib/server/reconcile.ts').DriftKind;
     name: string;
     detail: string;
   }
@@ -129,6 +129,8 @@
 
   const DRIFT_LABEL: Record<Drift['kind'], string> = {
     missing: 'Not running',
+    'storage-damaged': 'Storage damaged',
+    'recovery-required': 'Recovery required',
     stale: 'Out of date',
     unhealthy: 'Failing health check',
     'unexpected-running': 'Should be stopped',

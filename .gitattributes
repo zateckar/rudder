@@ -8,3 +8,5 @@ src/lib/server/provisioning/shell/**/*.service text eol=lf
 src/lib/server/provisioning/shell/**/*.timer   text eol=lf
 src/lib/server/provisioning/shell/**/*.conf    text eol=lf
 src/lib/server/provisioning/shell/**/*.yml     text eol=lf
+
+scripts/lifecycle-podman.sh text eol=lf

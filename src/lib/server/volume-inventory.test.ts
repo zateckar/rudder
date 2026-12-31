@@ -1,5 +1,6 @@
 import { expect, test } from 'bun:test';
-import { readInventory, verifyDetachedVolumes } from './volume-inventory';
+import { damagedVolume } from './resource-lifecycle';
+import { readInventory, verifyDetachedVolumes, verifyStorage } from './volume-inventory';
 import type { Container, ContainerInspect } from './podman';
 
 const root = '/var/lib/containers/storage/volumes';
@@ -79,4 +80,23 @@ test('detached storage recovery requires positive directory evidence for every v
   for (const bad of [missing, unverified]) {
     await expect(verifyDetachedVolumes(client, [present, bad])).rejects.toThrow('Cannot verify backing storage');
   }
+});
+
+test('preflight permits initial implicit creation but never silently replaces known storage', async () => {
+  const { client, events } = fixture();
+  const names = new Set(['lost']);
+  await verifyStorage(client, names, new Set());
+  await expect(verifyStorage(client, names)).rejects.toThrow('missing');
+  expect(events).toEqual([]);
+});
+
+test('damage is isolated by exact path and unknown evidence blocks replacement', async () => {
+  const { client, events } = fixture();
+  const error = new Error(`lstat ${root}/rustfs_data_0/_data: no such file or directory`);
+  expect(damagedVolume(error)).toBe('rustfs_data_0');
+  expect(damagedVolume(new Error('no such file or directory'))).toBeUndefined();
+  await expect(verifyStorage(client, new Set(['rustfs_data_0']))).rejects.toThrow('damaged');
+  await verifyStorage(client, new Set(['monitor-data']));
+  await expect(verifyStorage(client, new Set(['slow']))).rejects.toThrow('unknown');
+  expect(events.filter(e => e === 'removed')).toHaveLength(2);
 });

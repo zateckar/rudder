@@ -1,7 +1,8 @@
 import { error, redirect } from '@sveltejs/kit';
 import { availability, metricHistory } from '#lib/server/worker-history.ts';
 import { db, toSafeWorker } from '#lib/db/index.ts';
-import { containers, teams } from '#lib/db/schema.ts';
+import type { DriftEntry } from '#lib/server/reconcile.ts';
+import { containers, teams, reconcileReports, writerTransfers } from '#lib/db/schema.ts';
 import { eq } from 'drizzle-orm';
 import { requireWorker } from '#lib/server/auth.ts';
 
@@ -29,7 +30,21 @@ export const load = async ({ params, locals }: { params: { id: string }; locals:
   // container. Rudder no longer creates a team from a container label.
   const allTeams = await db.select({ id: teams.id, name: teams.name }).from(teams).all();
 
+  const report = db.select().from(reconcileReports).where(eq(reconcileReports.workerId, worker.id)).get();
+  const recovery = db.select().from(writerTransfers).where(eq(writerTransfers.workerId, worker.id)).get();
+  let damagedVolumes: string[] = [];
+  if (report) {
+    try {
+      const findings: DriftEntry[] = JSON.parse(report.findings);
+      damagedVolumes = findings.filter(f => f.kind === 'storage-damaged').map(f => f.name);
+    } catch {
+      console.warn('[workers] Cannot read worker storage findings');
+    }
+  }
+
   return {
+    damagedVolumes,
+    recoveringWriters: !!recovery,
     user: ctx.user,
     worker: safeWorker,
     teams: allTeams,
