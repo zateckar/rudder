@@ -278,3 +278,17 @@ describe('inspectVolume', () => {
     expect(client.inspectVolume('nope')).rejects.toThrow();
   });
 });
+
+test('worker cleanup can only request dangling image pruning', async () => {
+  const calls: string[] = [];
+  const stub = Bun.serve({ port: 0, fetch(request) {
+    const url = new URL(request.url);
+    calls.push(request.method + ' ' + url.pathname + ' ' + url.searchParams.get('filters'));
+    return Response.json({});
+  } });
+  const worker = createPodmanClient({ apiUrl: `http://127.0.0.1:${stub.port}` });
+  try {
+    await worker.pruneDanglingImages();
+    expect(calls).toEqual(['POST /images/prune {"dangling":["true"]}']);
+  } finally { worker.destroy(); stub.stop(true); }
+});

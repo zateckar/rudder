@@ -1,7 +1,8 @@
+import { rememberVolumeMounts } from './deployment-volumes';
 import { db } from '#lib/db/index.ts';
 import { applications, containers, workers } from '#lib/db/schema.ts';
 import { and, eq, sql } from 'drizzle-orm';
-import type { PodmanClient } from './podman';
+import { PodmanApiError, type PodmanClient } from './podman';
 import { withPodman } from './podman-client';
 import { withLock, workerDeployLock } from './locks';
 import { env } from './env';
@@ -41,12 +42,18 @@ export function runtimeIntentHelperCommand(id: string, intent: 'running' | 'stop
 }
 
 /** Call under the worker lock. A successful helper exit confirms the durable write. */
-async function persistWorkerIntent(client: PolicyClient, row: RuntimeRow, intent: 'running' | 'stopped'): Promise<void> {
+async function persistWorkerIntent(client: PolicyClient, row: RuntimeRow, intent: 'running' | 'stopped', allowAbsent = false): Promise<void> {
   const fresh = db.select().from(containers).where(and(eq(containers.id, row.id), eq(containers.containerId, row.containerId))).get();
   if (!fresh) throw new Error('Container identity changed before persisting worker runtime intent');
   const cacheKey = `${fresh.workerId}:${row.containerId}`;
   if (persisted.get(cacheKey) === intent) return;
-  const inspect = await client.getContainer(row.containerId);
+  let inspect;
+  try {
+    inspect = await client.getContainer(row.containerId);
+  } catch (error) {
+    if (allowAbsent && error instanceof PodmanApiError && error.isMissingContainer()) return;
+    throw error;
+  }
   const id = inspect.Id;
   if (!id || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(id)) throw new Error('Worker returned an invalid container identity');
   // Podman 4.9 cannot update restart policy. An independent boot marker works
@@ -74,6 +81,12 @@ async function persistWorkerIntent(client: PolicyClient, row: RuntimeRow, intent
 
 export async function suppressContainerRestart(client: PolicyClient, row: RuntimeRow): Promise<void> {
   await persistWorkerIntent(client, row, 'stopped');
+}
+
+// Only a displaced generation may already be absent. A missing candidate
+// must still fail promotion.
+export async function suppressDisplacedRestart(client: PolicyClient, row: RuntimeRow): Promise<void> {
+  await persistWorkerIntent(client, row, 'stopped', true);
 }
 
 export async function restoreContainerRestart(client: PolicyClient, row: RuntimeRow): Promise<void> {
@@ -140,6 +153,7 @@ export async function synchronizeWorkerRuntimePolicies(workerId: string, now: nu
       }
     }
     await withPodman(worker, async (client) => {
+      await rememberVolumeMounts(client, workerId, rows);
       for (const { container, app } of rows) {
         const wanted = container.desiredStatus ?? app?.desiredStatus ?? 'running';
         // `status` is the last sweep's reading, so a running container costs no request.

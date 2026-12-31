@@ -811,10 +811,10 @@
     }
   }
 
-  async function pruneSystem() {
+  async function pruneImages() {
     const ok = await confirmAction({
-      title: 'Prune this worker?',
-      body: 'Removes unused images, stopped containers, unused volumes and networks. Anything still in use is kept.',
+      title: 'Remove dangling images?',
+      body: 'Removes untagged images that no container uses. Stopped containers, rollback targets, volumes and networks are kept.',
       confirmLabel: 'Prune',
       danger: true,
     });
@@ -1344,8 +1344,8 @@
       </button>
       <button class="btn-tiny" onclick={collectMetrics} title="Manually collect worker and container metrics">{collectMsg || 'Collect Now'}</button>
       <a href="/workers/{data.worker.id}/edit" class="btn-tiny" title="Edit worker configuration">Edit</a>
-      <button class="btn-tiny btn-prune" disabled={pruning} onclick={pruneSystem} title="Prune unused images, containers, volumes, and networks">
-        {pruning ? 'Pruning…' : 'Prune'}
+      <button class="btn-tiny btn-prune" disabled={pruning} onclick={pruneImages} title="Remove dangling images">
+        {pruning ? 'Pruning…' : 'Prune images'}
       </button>
       <button class="btn-tiny btn-delete" onclick={deleteWorker} title="Delete this worker">Delete</button>
     {/snippet}

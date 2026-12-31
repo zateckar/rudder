@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { readInventory } from './volume-inventory';
+import { readInventory, verifyDetachedVolumes } from './volume-inventory';
 import type { Container, ContainerInspect } from './podman';
 
 const root = '/var/lib/containers/storage/volumes';
@@ -70,4 +70,13 @@ test('normal usage and operations needing only the inventory never create helper
   client.volumeUsage = async () => new Map([['monitor-data', 99]]);
   expect((await readInventory(client, true)).usage?.get('monitor-data')).toBe(99);
   expect(events).toEqual(['monitor']);
+});
+
+test('detached storage recovery requires positive directory evidence for every volume', async () => {
+  const { client } = fixture();
+  const [missing, present, empty, unverified] = await client.listVolumes();
+  await verifyDetachedVolumes(client, [present, empty]);
+  for (const bad of [missing, unverified]) {
+    await expect(verifyDetachedVolumes(client, [present, bad])).rejects.toThrow('Cannot verify backing storage');
+  }
 });

@@ -20,13 +20,14 @@ import { ensureAppNetwork, teardownAppNetwork } from '#lib/server/networks.ts';
 import { env } from '#lib/server/env.ts';
 import { MountPolicyError, realizeMounts, type MountIntent } from '#lib/server/mounts.ts';
 import { StorageHandoff, writableSources, writableBinds } from './storage-handoff';
-import { assertDeploymentVolumeAccess } from './deployment-volumes';
+import { verifyDetachedVolumes } from './volume-inventory';
+import { assertDeploymentVolumeAccess, rememberVolumeMounts } from './deployment-volumes';
 import { AuthorizationError } from './auth';
 // Deploys are serialized per worker; see `workerDeployLock`.
 import { LockError, withLock, workerDeployLock } from '#lib/server/locks.ts';
 import { commitGenerationCutover, revertGenerationCutover, revertRetainedGenerationCutover, type DeploymentConfiguration } from './lifecycle-cutover';
 import { expectedRoutingHash, waitForRoutingAcknowledgement } from './routing-convergence';
-import { suppressContainerRestart, restoreContainerRestart } from './runtime-policy';
+import { suppressDisplacedRestart, suppressContainerRestart, restoreContainerRestart } from './runtime-policy';
 import {
   parseDigestRecord,
   pinnedImageFor,
@@ -1019,7 +1020,18 @@ async function deployApplication(
   // for the life of the process, the same leak the deploy client below avoids.
   const volumeClient = getRestPodmanClient(worker);
   try {
-    await assertDeploymentVolumeAccess(app, worker, plan, volumeClient, originalConfiguration);
+    const detached = await assertDeploymentVolumeAccess(app, worker, plan, volumeClient, originalConfiguration);
+    if (detached.length) {
+      try {
+        await verifyDetachedVolumes(volumeClient, detached);
+      } catch {
+        throw new AuthorizationError('Could not verify detached volume storage. Inspect the worker before recovery.', 409);
+      }
+      const checked = await assertDeploymentVolumeAccess(app, worker, plan, volumeClient, originalConfiguration);
+      if (checked.length !== detached.length || checked.some(v => !detached.some(d => v.name === d.name && v.createdAt === d.createdAt && v.mountpoint === d.mountpoint))) {
+        throw new AuthorizationError('Detached volume inventory changed during verification. Retry the deployment.', 409);
+      }
+    }
   } catch (error) {
     if (error instanceof AuthorizationError) return { success: false, message: error.message, statusCode: error.statusCode };
     throw error;
@@ -1288,7 +1300,7 @@ async function deployApplication(
         .filter((c) => !newRowIds.has(c.id));
       previousActive = superseded.filter((c) => c.state === 'active');
       // Durable boot exclusion precedes demotion, including on Podman 4.9.
-      for (const row of superseded) await suppressContainerRestart(podmanClient, row);
+      for (const row of superseded) await suppressDisplacedRestart(podmanClient, row);
       commitGenerationCutover(worker.id, [...newRowIds], previousActive.map((c) => c.id), deploymentId, app.id, 'running', rollback?.configuration);
       cutoverCommitted = true;
       // Traffic has already moved to the new generation, so a failure restoring
@@ -1390,6 +1402,16 @@ async function deployApplication(
         .where(eq(deployments.id, deploymentId)).run();
     });
 
+    // Record worker evidence while the new generation is still under the
+    // deployment lock. Policy synchronization backfills older rows and retries.
+    if (plan.containers.some(c => c.mounts.some(m => m.kind === 'volume'))) {
+      try {
+        const active = db.select().from(containers).where(eq(containers.deploymentId, deploymentId)).all();
+        await rememberVolumeMounts(podmanClient, worker.id, active.map(container => ({ container, app })));
+      } catch {
+        console.warn('[deploy] Mount evidence will be retried during worker synchronization');
+      }
+    }
     return { success: true, message: 'Application deployed', deploymentId };
   } catch (error: any) {
     console.error('Deployment error:', error);
@@ -1749,7 +1771,7 @@ async function rollbackWithClient(
     reportProgress?.('routing');
     for (const row of current) {
       suppressed.push(row);
-      await suppressContainerRestart(podmanClient, row);
+      await suppressDisplacedRestart(podmanClient, row);
     }
     commitGenerationCutover(worker.id, retained.map((c) => c.id), current.map((c) => c.id), deploymentId, app.id, 'running', restored);
   } catch (error: any) {

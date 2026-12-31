@@ -274,6 +274,11 @@ export const applicationTemplates = sqliteTable('application_templates', {
 });
 
 export const containers = sqliteTable('containers', {
+  /** Worker-observed private mounts. Recreated or reassigned rows cannot inherit them. */
+  volumeEvidence: text('volume_evidence', { mode: 'json' }).$type<{
+    workerId: string; applicationId: string; teamId: string | null; containerId: string;
+    mounts: { name: string; createdAt: string; mountpoint: string }[];
+  }>(),
   id: text('id').primaryKey(),
   applicationId: text('application_id').references(() => applications.id),
   workerId: text('worker_id').references(() => workers.id),

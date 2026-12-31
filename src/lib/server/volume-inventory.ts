@@ -52,6 +52,17 @@ async function measure(client: Reader, volumes: PodmanVolume[], usage: Map<strin
   }
 }
 
+// Podman metadata can survive the removal of the backing directory. Inspect
+// the parent read-only, before a named mount could initialize empty storage.
+export async function verifyDetachedVolumes(client: Reader, volumes: PodmanVolume[]) {
+  const usage = new Map<string, number>();
+  const broken = new Set<string>();
+  await measure(client, volumes, usage, broken);
+  for (const { name } of volumes) {
+    if (!usage.has(name) || broken.has(name)) throw new Error(`Cannot verify backing storage for "${name}".`);
+  }
+}
+
 async function activeMounts(client: Reader, owners: Map<string, string>) {
   const active = new Map<string, Set<string>>();
   const list = (await client.listContainers(true)).filter(c =>

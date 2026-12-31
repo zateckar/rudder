@@ -3,7 +3,7 @@ import { afterEach, describe, expect, test } from 'bun:test';
 import { db } from '#lib/db/index.ts';
 import { applications, containers, teams, volumes, workers } from '#lib/db/schema.ts';
 import { eq } from 'drizzle-orm';
-import { assertDeploymentVolumeAccess, bareVolumeAccessForTeam, type VolumeAccessSource } from './deployment-volumes';
+import { rememberVolumeMounts, assertDeploymentVolumeAccess, bareVolumeAccessForTeam, type VolumeAccessSource } from './deployment-volumes';
 import { desiredState } from './reconcile';
 import { executeApplicationDeploy } from './deploy';
 import { evictPodmanClient } from './podman-client';
@@ -188,6 +188,45 @@ spec:
     await expect(assertDeploymentVolumeAccess(a, f.worker, f.plan(a), f.source())).rejects.toThrow('without an attributable application mount');
   });
 
+  test('recovers only a previously inspected detached volume for the same missing active row', async () => {
+    const f = await fixture();
+    const app = await f.app();
+    const live = await f.mounted(app);
+    const source = f.source();
+    const volume = { name: 'pgdata', createdAt: '2026-03-04T10:20:30.123456789Z',
+      mountpoint: '/var/lib/containers/storage/volumes/pgdata/_data', labels: {} };
+    source.listVolumes = async () => [volume];
+    source.getContainer = async () => ({ ...live, Mounts: [{ Type: 'volume', Name: 'pgdata' }] });
+    const row = () => db.select().from(containers).where(eq(containers.containerId, live.Id)).get()!;
+    const set = (values: Partial<typeof containers.$inferInsert>) =>
+      db.update(containers).set(values).where(eq(containers.containerId, live.Id)).run();
+    const check = () => assertDeploymentVolumeAccess(app, f.worker, f.plan(app), source);
+    await rememberVolumeMounts(source, f.worker.id, [{ app, container: row() }]);
+    await expect(check()).rejects.toThrow('without an attributable');
+    set({ status: 'missing' });
+    expect(await check()).toEqual([volume]);
+    expect((await bareVolumeAccessForTeam(f.owner, f.worker, ['pgdata'], source)).get('pgdata')).toContain('without an attributable');
+    const proof = row().volumeEvidence!;
+    for (const changed of [{ teamId: f.otherTeam }, { applicationId: 'old' }, { workerId: 'old' }, { containerId: 'old' }]) {
+      set({ volumeEvidence: { ...proof, ...changed } });
+      await expect(check()).rejects.toThrow('without an attributable');
+    }
+    set({ volumeEvidence: proof, state: 'draining' });
+    await expect(check()).rejects.toThrow('without an attributable');
+    set({ state: 'active' });
+    for (const list of [[], [{ ...volume, createdAt: volume.createdAt.replace('789', '790') }],
+      [{ ...volume, mountpoint: '/different' }]]) {
+      source.listVolumes = async () => list;
+      await expect(check()).rejects.toThrow('missing or has changed');
+    }
+    source.listVolumes = async () => [volume];
+    const foreign = await f.app(f.otherTeam);
+    await expect(check()).rejects.toThrow('reserved by another');
+    const mounted = f.source([await f.mounted(foreign)]);
+    mounted.listVolumes = source.listVolumes;
+    await expect(assertDeploymentVolumeAccess(app, f.worker, f.plan(app), mounted)).rejects.toThrow('outside this application');
+  });
+
   test('does not trust application labels on unrecorded containers', async () => {
     const f = await fixture();
     const a = await f.app();
@@ -295,7 +334,7 @@ spec:
       const path = new URL(request.url).pathname;
       requests.push(`${request.method} ${path}`);
       if (path.endsWith('/volumes/json')) return Response.json([{ Name: 'pgdata' }]);
-      if (path === '/containers/json') return Response.json([{ Id: live.Id, Names: [live.Name] }]);
+      if (path === '/containers/json') return Response.json([{ Id: live.Id, Names: [live.Name], State: 'running' }]);
       if (path === `/containers/${live.Id}/json`) return Response.json(live);
       return new Response('Unexpected request', { status: 500 });
     } });

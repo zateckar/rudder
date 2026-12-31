@@ -104,7 +104,7 @@ export class PodmanApiError extends Error {
    */
   isMissingContainer(): boolean {
     if (this.status !== 404) return false;
-    return /no such container/i.test(this.detail);
+    return /no such container|no container with name or ID .+ found/i.test(this.detail);
   }
 
   /** Build one from a raw response body, digging out the human-readable part. */
@@ -838,8 +838,10 @@ export class PodmanClient {
     return volumeUsageMap(await this.systemDf());
   }
 
-  async systemPrune(all: boolean = true): Promise<any> {
-    return this.request<any>(`/v4.0.0/libpod/system/prune?all=${all}`, { method: 'POST' });
+  async pruneDanglingImages(): Promise<unknown> {
+    // System prune also deletes stopped containers, including rollback targets.
+    const filters = encodeURIComponent(JSON.stringify({ dangling: ['true'] }));
+    return this.request(`/images/prune?filters=${filters}`, { method: 'POST' });
   }
 
   async events(since?: string, until?: string, filters?: Record<string, string[]>): Promise<any[]> {
@@ -872,7 +874,13 @@ export class PodmanClient {
   }
 
   async listContainers(all: boolean = true): Promise<Container[]> {
-    return this.request<Container[]>(`/containers/json?all=${all}`);
+    const rows = await this.request<Container[]>(`/containers/json?all=${all}`);
+    if (!Array.isArray(rows) || rows.some(row => typeof row?.Id !== 'string' || !row.Id.trim() ||
+        typeof row.State !== 'string' || !row.State.trim() || row.State === 'missing') ||
+        new Set(rows.map(row => row.Id)).size !== rows.length) {
+      throw new Error('Incomplete Podman container inventory');
+    }
+    return rows;
   }
 
   async getContainer(id: string): Promise<ContainerInspect> {
@@ -1184,7 +1192,7 @@ export class PodmanClient {
    * against a real worker: `/libpod/volumes/json`, `/libpod/volumes/create`,
    * `/libpod/volumes/{name}/json` and `DELETE /libpod/volumes/{name}` all answer
    * a bare `404 Not Found`, while the same paths under `/v4.0.0/` work. The
-   * version is spelled the same way `systemPrune` already spells it.
+   * versioned path is tried first.
    *
    * That is the reason this is a method rather than four inline try/catches, and
    * the reason `removeVolume` reads the error from the *fallback* rather than the
@@ -1225,7 +1233,12 @@ export class PodmanClient {
    */
   async listVolumes(): Promise<PodmanVolume[]> {
     const raw = await this.volumeRequest<any>('/json', '');
-    const list = Array.isArray(raw) ? raw : (raw?.Volumes ?? []);
+    const list = Array.isArray(raw) ? raw : raw?.Volumes;
+    if (raw?.Warnings?.length || !Array.isArray(list) ||
+        list.some(v => typeof v?.Name !== 'string' || !v.Name.trim()) ||
+        new Set(list.map((v: any) => v.Name)).size !== list.length) {
+      throw new Error('Incomplete Podman volume inventory');
+    }
     return list.map((v: any) => PodmanClient.toVolume(v));
   }
 
