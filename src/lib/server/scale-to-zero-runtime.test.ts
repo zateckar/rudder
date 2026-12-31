@@ -26,7 +26,7 @@ function phase() {
 beforeEach(() => {
   const now = new Date();
   db.insert(workers).values({ id: workerId, name: workerId, hostname: 'worker.invalid', sshUser: 'ubuntu',
-    podmanApiUrl: 'https://worker.invalid', createdAt: now, routingMode: 'http' }).run();
+    podmanApiUrl: 'https://worker.invalid', createdAt: now }).run();
   db.insert(applications).values({ id: applicationId, workerId, name: applicationId, createdAt: now,
     updatedAt: now, scaleToZeroIdleMinutes: 15 }).run();
   db.insert(containers).values({ id: member, applicationId, workerId, containerId: member, name: 'backend',
@@ -47,7 +47,7 @@ test('sleep and wake use one bundle and worker receipts can arrive under the dep
     workerId, desiredStatus: 'running', scaleToZeroIdleMinutes: 15,
   });
   expect(db.select().from(workers).where(eq(workers.id, workerId)).get()).toMatchObject({
-    routingMode: 'http', configAppliedHash: intent.bundleHash,
+    configAppliedHash: intent.bundleHash,
   });
   const accepted = await acceptRuntimeIntent(intent);
   expect(accepted.revision).toBe(1);

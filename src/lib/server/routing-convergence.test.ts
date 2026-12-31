@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { eq, sql } from 'drizzle-orm';
 import { db } from '#lib/db/index.ts';
 import { applications, containers, workers } from '#lib/db/schema.ts';
+import { GET as appsec } from '../../routes/api/workers/[id]/appsec-config/+server';
 import { GET, POST } from '../../routes/api/workers/[id]/traefik-config/+server';
 import { acknowledgeRoutingSnapshot, expectedRoutingHash, routingSnapshot, waitForRoutingAcknowledgement } from './routing-convergence';
 
@@ -18,7 +19,7 @@ function worker() { return db.select().from(workers).where(eq(workers.id, worker
 beforeAll(() => {
   const now = new Date();
   db.insert(workers).values({ id: workerId, name: workerId, hostname: 'localhost', sshUser: 'root',
-    podmanApiUrl: 'http://localhost:9999', routingMode: 'http', configToken: token, createdAt: now }).run();
+    podmanApiUrl: 'http://localhost:9999', configToken: token, createdAt: now }).run();
   db.insert(applications).values({ id: appId, name: 'routing-ack-test', workerId, manifest: 'nginx',
     createdAt: now, updatedAt: now }).run();
 });
@@ -29,6 +30,14 @@ afterAll(() => {
 });
 
 describe('routing installation acknowledgement', () => {
+  test('AppSec conditional requests use installed file bytes and still authenticate', async () => {
+    const result = await appsec(event('GET'));
+    const tag = '"' + new Bun.CryptoHasher('sha256').update(await result.text()).digest('hex') + '"';
+    expect(result.headers.get('etag')).toBe(tag);
+    const headers = { 'If-None-Match': tag };
+    expect((await appsec(event('GET', undefined, token, headers))).status).toBe(304);
+    expect((await appsec(event('GET', undefined, 'invalid', headers))).status).toBe(401);
+  });
   test('fetch and conditional fetch never acknowledge installation', async () => {
     const response = await GET(event('GET'));
     expect(response.status).toBe(200);

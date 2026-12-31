@@ -1,23 +1,17 @@
 import { describe, expect, test } from 'bun:test';
 import {
   configForRouteGroups,
-  labelsToDynamicConfig,
+  dashboardRoutes,
+  type DynamicConfig,
   buildMiddlewareOpts,
   pruneEmptySections,
   assembleWorkerConfig,
   containerRoutes,
   tokenForwardingApps,
 } from './traefik-config';
-import { generateTraefikLabelsForApp } from './provisioning';
+import { generateTraefikConfigForApp } from './provisioning';
 import { traefikRouterName } from './domains';
 import { encryptField } from './encryption';
-
-/**
- * The migration from container labels to control-plane-served configuration is
- * only safe if both describe the same routing. These tests are that argument:
- * they run the label generator the deploy path uses, convert its output, and
- * assert the resulting document.
- */
 
 const OIDC = {
   providerURL: 'https://idp.example.com',
@@ -26,13 +20,13 @@ const OIDC = {
   sessionEncryptionKey: 'a'.repeat(32),
 };
 
-function convert(labels: Record<string, string>) {
-  return labelsToDynamicConfig(labels);
+function appConfig(name: string, domain: string, port: number, ws = true,
+  opts?: Parameters<typeof generateTraefikConfigForApp>[4], global = false): DynamicConfig {
+  return generateTraefikConfigForApp(name, domain, [{ key: '', entryPoint: 'websecure', ports: [port] }], ws, opts, global);
 }
 
-describe('labelsToDynamicConfig — routers', () => {
-  const labels = generateTraefikLabelsForApp('shop', 'shop.example.com', 31000);
-  const doc = convert(labels);
+describe('file routing — routers', () => {
+  const doc = appConfig('shop', 'shop.example.com', 31000);
 
   test('drops the docker-provider-only enable flag', () => {
     expect(JSON.stringify(doc)).not.toContain('traefik.enable');
@@ -42,11 +36,11 @@ describe('labelsToDynamicConfig — routers', () => {
     expect(doc.http.routers['shop-secure'].rule).toBe('Host(`shop.example.com`)');
   });
 
-  test('turns the comma-joined entrypoints into a list', () => {
+  test('uses an entryPoint list', () => {
     expect(doc.http.routers['shop-secure'].entryPoints).toEqual(['websecure']);
   });
 
-  test('turns `tls: "true"` into the object the file provider expects', () => {
+  test('uses a TLS object with a certificate resolver', () => {
     expect(doc.http.routers['shop-secure'].tls).toEqual({ certResolver: 'letsencrypt' });
   });
 
@@ -66,20 +60,18 @@ describe('labelsToDynamicConfig — routers', () => {
   });
 });
 
-describe('labelsToDynamicConfig — services', () => {
-  test('expands server.url into a servers list', () => {
-    const doc = convert(generateTraefikLabelsForApp('shop', 'shop.example.com', 31000));
+describe('file routing — services', () => {
+  test('uses a servers list', () => {
+    const doc = appConfig('shop', 'shop.example.com', 31000);
     expect(doc.http.services.shop.loadBalancer.servers).toEqual([
       { url: 'http://127.0.0.1:31000' },
     ]);
   });
 
-  test('camel-cases the health check block', () => {
-    const doc = convert(
-      generateTraefikLabelsForApp('shop', 'shop.example.com', 31000, true, {
-        healthCheckPath: '/healthz',
-      }),
-    );
+  test('adds the health check block', () => {
+    const doc = appConfig('shop', 'shop.example.com', 31000, true, {
+      healthCheckPath: '/healthz',
+    });
     expect(doc.http.services.shop.loadBalancer.healthCheck).toEqual({
       path: '/healthz',
       interval: '10s',
@@ -88,14 +80,12 @@ describe('labelsToDynamicConfig — services', () => {
   });
 });
 
-describe('labelsToDynamicConfig — middlewares', () => {
+describe('file routing — middlewares', () => {
   test('rate limit numbers deserialise as numbers, not strings', () => {
-    const doc = convert(
-      generateTraefikLabelsForApp('shop', 'shop.example.com', 31000, true, {
-        rateLimitAvg: 100,
-        rateLimitBurst: 250,
-      }),
-    );
+    const doc = appConfig('shop', 'shop.example.com', 31000, true, {
+      rateLimitAvg: 100,
+      rateLimitBurst: 250,
+    });
     const rl = doc.http.middlewares['shop-ratelimit'].rateLimit;
     expect(rl.average).toBe(100);
     expect(rl.burst).toBe(250);
@@ -104,27 +94,19 @@ describe('labelsToDynamicConfig — middlewares', () => {
     expect(rl.period).toBe('1s');
   });
 
-  test('rewrites @docker references to @file', () => {
-    // In labels mode the per-app middleware is defined by the docker provider.
-    // Here the same file defines and references it, so a stale @docker suffix
-    // would leave the router pointing at a middleware that does not exist —
-    // and Traefik drops routers with unresolvable middlewares.
-    const doc = convert(
-      generateTraefikLabelsForApp('shop', 'shop.example.com', 31000, true, {
-        rateLimitAvg: 100,
-      }),
-    );
+  test('only uses file-provider references', () => {
+    const doc = appConfig('shop', 'shop.example.com', 31000, true, {
+      rateLimitAvg: 100,
+    });
     expect(doc.http.routers['shop-secure'].middlewares).toContain('shop-ratelimit@file');
     expect(JSON.stringify(doc)).not.toContain('@docker');
   });
 
   test('per-app OIDC keeps the plugin schema exactly as the plugin expects', () => {
-    const doc = convert(
-      generateTraefikLabelsForApp('shop', 'shop.example.com', 31000, true, {
-        authType: 'oidc',
-        authConfig: { ...OIDC, allowedUsers: ['a@example.com', 'b@example.com'] },
-      }),
-    );
+    const doc = appConfig('shop', 'shop.example.com', 31000, true, {
+      authType: 'oidc',
+      authConfig: { ...OIDC, allowedUsers: ['a@example.com', 'b@example.com'] },
+    });
     const plugin = doc.http.middlewares['shop-oidc'].plugin['traefik-oidc-auth'];
     expect(plugin.Provider.Url).toBe('https://idp.example.com');
     expect(plugin.Provider.UsePkce).toBe(true);
@@ -133,13 +115,11 @@ describe('labelsToDynamicConfig — middlewares', () => {
     expect(plugin.Authorization.CheckOnEveryRequest).toBe(true);
   });
 
-  test('indexed label keys become arrays', () => {
-    const doc = convert(
-      generateTraefikLabelsForApp('shop', 'shop.example.com', 31000, true, {
-        authType: 'oidc',
-        authConfig: { ...OIDC, allowedUsers: ['a@example.com', 'b@example.com'] },
-      }),
-    );
+  test('scopes and claims are arrays', () => {
+    const doc = appConfig('shop', 'shop.example.com', 31000, true, {
+      authType: 'oidc',
+      authConfig: { ...OIDC, allowedUsers: ['a@example.com', 'b@example.com'] },
+    });
     const plugin = doc.http.middlewares['shop-oidc'].plugin['traefik-oidc-auth'];
     expect(plugin.Scopes).toEqual(['openid', 'profile', 'email', 'offline_access']);
     expect(plugin.SessionCookie.MaxAge).toBe(604800);
@@ -151,59 +131,62 @@ describe('labelsToDynamicConfig — middlewares', () => {
   });
 
   test('global OIDC is referenced but not redefined', () => {
-    const doc = convert(generateTraefikLabelsForApp('shop', 'shop.example.com', 31000, true, undefined, true));
+    const doc = appConfig('shop', 'shop.example.com', 31000, true, undefined, true);
     expect(doc.http.routers['shop-secure'].middlewares).toContain('global-oidc@file');
     // The middleware itself comes from the worker's OIDC settings, merged in by
-    // buildWorkerDynamicConfig — not from the label conversion.
+    // buildWorkerDynamicConfig.
     expect(doc.http.middlewares['global-oidc']).toBeUndefined();
   });
-});
 
-describe('equivalence with the label output', () => {
-  /** Every routing fact a label expresses must survive the conversion. */
-  const cases: Array<[string, Parameters<typeof generateTraefikLabelsForApp>]> = [
-    ['plain app', ['shop', 'shop.example.com', 31000]],
-    ['rate limited', ['shop', 'shop.example.com', 31000, true, { rateLimitAvg: 50 }]],
-    ['health checked', ['shop', 'shop.example.com', 31000, true, { healthCheckPath: '/up' }]],
-    ['global oidc', ['shop', 'shop.example.com', 31000, true, undefined, true]],
-    ['public app', ['shop', 'shop.example.com', 31000, true, { authType: 'none' }, true]],
-    ['per-app oidc', ['shop', 'shop.example.com', 31000, true, { authType: 'oidc', authConfig: OIDC }]],
-    ['no websocket', ['shop', 'shop.example.com', 31000, false]],
-  ];
+  test('the WebSocket route inherits the complete protected middleware chain', () => {
+    const { http } = appConfig('shop', 'shop.example.com', 31000, true, {
+      rateLimitAvg: 10, tokenHeaders: { idTokenHeader: 'X-Id' },
+    }, true);
+    for (const name of ['shop-secure', 'shop-secure-ws']) {
+      expect(http.routers[name].middlewares).toEqual([
+        'crowdsec@file', 'security-headers@file', 'shop-ratelimit@file', 'shop-oidc-tokens@file',
+      ]);
+    }
+  });
 
-  for (const [name, args] of cases) {
-    test(`${name}: every router, service and middleware is carried over`, () => {
-      const labels = generateTraefikLabelsForApp(...args);
-      const doc = convert(labels);
+  test('per-app login replaces global login and rejects unsafe bypass matchers', () => {
+    const { http } = appConfig('shop', 'shop.example.com', 31000, true, {
+      authType: 'oidc',
+      authConfig: { ...OIDC, providerURL: OIDC.providerURL + '/.well-known/openid-configuration',
+        scopes: ['openid'], callbackURL: '/custom', excludedURLs: ['/health', '/invalid path'] },
+    }, true);
+    expect(http.routers['shop-secure'].middlewares).toEqual([
+      'crowdsec@file', 'security-headers@file', 'shop-oidc@file',
+    ]);
+    const plugin = http.middlewares['shop-oidc'].plugin['traefik-oidc-auth'];
+    expect(plugin.BypassAuthenticationRule).toBe('PathPrefix(`/health`)');
+    expect(plugin.Provider.Url).toBe(OIDC.providerURL);
+    expect(plugin.Scopes).toEqual(['openid', 'offline_access']);
+    expect(plugin.CallbackUri).toBe('/custom');
+  });
 
-      const namesIn = (kind: string) =>
-        new Set(
-          Object.keys(labels)
-            .filter((k) => k.startsWith(`traefik.http.${kind}.`))
-            .map((k) => k.split('.')[3]),
-        );
-
-      expect(new Set(Object.keys(doc.http.routers))).toEqual(namesIn('routers'));
-      expect(new Set(Object.keys(doc.http.services))).toEqual(namesIn('services'));
-      expect(new Set(Object.keys(doc.http.middlewares))).toEqual(namesIn('middlewares'));
-
-      // The middleware chain is the part most likely to silently lose an entry.
-      const chain = labels['traefik.http.routers.shop-secure.middlewares'].split(',');
-      expect(doc.http.routers['shop-secure'].middlewares).toHaveLength(chain.length);
-    });
-  }
-
-  test('no label value is left behind as an unconverted dotted key', () => {
-    const labels = generateTraefikLabelsForApp('shop', 'shop.example.com', 31000, true, {
+  test('uses the native file-provider schema', () => {
+    const doc = appConfig('shop', 'shop.example.com', 31000, true, {
       rateLimitAvg: 10,
       authType: 'oidc',
       authConfig: { ...OIDC, excludedURLs: ['/health', '/metrics'] },
     });
-    const flat = JSON.stringify(convert(labels));
+    const flat = JSON.stringify(doc);
     expect(flat).not.toContain('traefik.http.');
     expect(flat).not.toContain('loadbalancer');
     expect(flat).not.toContain('certresolver');
   });
+});
+
+test('literal boolean strings stay strings in OIDC credentials and service names', () => {
+  const { http } = configForRouteGroups([{
+    routerBase: 'true', domain: 'shop.example.com',
+    entries: [{ key: '', entryPoint: 'websecure', ports: [31000] }],
+    middlewareOpts: { authType: 'oidc', authConfig: { ...OIDC, clientID: 'true', clientSecret: 'false' } },
+  }], false);
+  expect(http.routers['true-secure'].service).toBe('true');
+  expect(http.middlewares['true-oidc'].plugin['traefik-oidc-auth'].Provider)
+    .toMatchObject({ ClientId: 'true', ClientSecret: 'false', UsePkce: true });
 });
 
 describe('containerRoutes', () => {
@@ -267,13 +250,13 @@ describe('long application names', () => {
   });
 
   test('the generator names its routers and services with the full identifier', () => {
-    const labels = generateTraefikLabelsForApp(base, 'app.example.com', [
-      { key: '', entryPoint: 'websecure', hostPort: 31000 },
-      { key: 'p1', entryPoint: 'websecure-1', hostPort: 31001 },
+    const { http } = generateTraefikConfigForApp(base, 'app.example.com', [
+      { key: '', entryPoint: 'websecure', ports: [31000] },
+      { key: 'p1', entryPoint: 'websecure-1', ports: [31001] },
     ]);
-    expect(labels[`traefik.http.routers.${base}-secure.service`]).toBe(base);
-    expect(labels[`traefik.http.services.${base}.loadbalancer.server.url`]).toBe('http://127.0.0.1:31000');
-    expect(labels[`traefik.http.services.${base}-p1.loadbalancer.server.url`]).toBe('http://127.0.0.1:31001');
+    expect(http.routers[base + '-secure'].service).toBe(base);
+    expect(http.services[base].loadBalancer.servers[0].url).toBe('http://127.0.0.1:31000');
+    expect(http.services[base + '-p1'].loadBalancer.servers[0].url).toBe('http://127.0.0.1:31001');
   });
 
   test('replicas attach to the services the generator defined', () => {
@@ -524,8 +507,6 @@ describe('assembleWorkerConfig', () => {
     const served = assembleWorkerConfig(GROUPS, true, oidc);
     expect(served.http.middlewares!['global-oidc']).toBeDefined();
     expect(served.http.routers!['global-oidc-callback']).toBeDefined();
-    // The app router references it, and now the definition ships with it —
-    // that is what removes the manual "Apply to Traefik" step.
     expect(served.http.routers!['shop-secure'].middlewares).toContain('global-oidc@file');
   });
 
@@ -681,4 +662,16 @@ describe('tokenForwardingApps', () => {
     expect(referenced.length).toBeGreaterThan(0);
     expect([...new Set(referenced)].sort()).toEqual(defined.sort());
   });
+});
+
+test('dashboard lists control-plane routers without sending middleware credentials', () => {
+  const config = appConfig('shop', 'shop.example.com', 31000, true, {
+    authType: 'oidc', authConfig: { ...OIDC, clientSecret: 'hidden-secret' },
+  });
+  config.http.routers.callback = { entrypoints: ['websecure'], service: 'noop@internal' };
+  const routes = dashboardRoutes(config);
+  expect(routes.map(row => row.router)).toEqual(['shop-secure', 'shop-secure-ws', 'callback']);
+  expect(routes.every(row => row.entrypoint === 'websecure')).toBe(true);
+  expect(JSON.stringify(routes)).not.toContain('hidden-secret');
+  expect(dashboardRoutes({ http: {} })).toEqual([]);
 });

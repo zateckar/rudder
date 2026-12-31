@@ -25,7 +25,7 @@ export interface NetworkPolicyView {
   version: string;
 }
 
-export const CONTROL_PLANE_ROUTING_REQUIRED = 'Network access rules require control-plane routing.';
+export const CONTROL_PLANE_ROUTING_REQUIRED = 'Assign a worker before configuring network access rules.';
 
 export interface TrafficSource {
   ip: string;

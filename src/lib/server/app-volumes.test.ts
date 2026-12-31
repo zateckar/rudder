@@ -56,7 +56,6 @@ function workerRow(): typeof workers.$inferSelect {
     hostname: 'alpha.example.com',
     baseDomain: 'alpha.apps.example.com',
     status: 'online',
-    routingMode: 'http',
   } as typeof workers.$inferSelect;
 }
 

@@ -1,3 +1,4 @@
+import { acknowledgeRoutes } from '../../../test/routing';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from 'bun:test';
 import { db } from '#lib/db/index.ts';
 import { applications, auditLogs, containers, deployments, workers } from '#lib/db/schema.ts';
@@ -51,7 +52,7 @@ beforeAll(() => {
     if (path.startsWith('/containers/') && path.endsWith('/json')) {
       return Response.json({
         Id: path.split('/')[2], Config: { Labels: { 'rudder.managed': 'true' } },
-        State: { Running: true, Status: 'running', ExitCode: 0 }, HostConfig: {},
+        State: { Running: true, Health: { Status: 'healthy' }, Status: 'running', ExitCode: 0 }, HostConfig: {},
       });
     }
     if (path.endsWith('/wait')) return Response.json({ StatusCode: 0 });
@@ -90,7 +91,7 @@ async function fixture(options: {
   const now = new Date();
   await db.insert(workers).values({
     id: workerId, name: 'image-update-test', hostname: 'update.example.com',
-    sshUser: 'root', podmanApiUrl: server.url.origin, routingMode: 'labels',
+    sshUser: 'root', podmanApiUrl: server.url.origin,
     status: 'online', createdAt: now,
   });
   await db.insert(applications).values({
@@ -280,8 +281,14 @@ describe('automatic deploy safeguards and execution', () => {
     expect((await db.select().from(applications).where(eq(applications.id, app.id)).get())!.autoUpdateLastCheckedAt).not.toBeNull();
   });
   test('deploys changed bytes by digest and records history and audit', async () => {
-    const { app } = await fixture();
-    const result = await executeApplicationDeploy(app.id, null, { automaticImageUpdate: true });
+    const { app, worker } = await fixture();
+    await acknowledgeRoutes(worker.id);
+    const result = await executeApplicationDeploy(app.id, null, {
+      automaticImageUpdate: true,
+      reportProgress(stage) {
+        if (stage === 'acknowledging') void acknowledgeRoutes(worker.id);
+      },
+    });
     expect(result.success).toBe(true);
     expect(createdImages).toEqual([NEW]);
     const history = await db.select().from(deployments).where(eq(deployments.applicationId, app.id)).all();
@@ -293,7 +300,7 @@ describe('automatic deploy safeguards and execution', () => {
     expect(JSON.parse(audit!.details!).via).toBe('image_update');
     await checkApplicationImageUpdates();
     expect(createdImages).toEqual([NEW]);
-  });
+  }, 40_000);
   test('HTTP-200 progress errors fail closed and retry at the configured interval', async () => {
     const { app } = await fixture();
     failingImages.add('nginx:latest');

@@ -11,7 +11,6 @@ import {
   parseGenerationalName,
   retentionExpired,
   retentionMs,
-  supportsBlueGreen,
 } from './generations';
 
 describe('generational names', () => {
@@ -59,15 +58,6 @@ describe('nextGeneration', () => {
 
   test('ignores values that are not numbers', () => {
     expect(nextGeneration([1, NaN, 3])).toBe(4);
-  });
-});
-
-describe('supportsBlueGreen', () => {
-  test('only http routing mode', () => {
-    expect(supportsBlueGreen({ routingMode: 'http' })).toBe(true);
-    expect(supportsBlueGreen({ routingMode: 'labels' })).toBe(false);
-    expect(supportsBlueGreen({})).toBe(false);
-    expect(supportsBlueGreen({ routingMode: null })).toBe(false);
   });
 });
 

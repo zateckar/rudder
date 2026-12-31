@@ -101,20 +101,6 @@ export function nextGeneration(existing: readonly number[]): number {
 }
 
 /**
- * Whether an application's worker can do a blue/green deploy.
- *
- * Only `http` routing mode can. In `labels` mode the routing lives in container
- * labels, so two generations would each define the same Traefik router and
- * service with different backends; Traefik resolves that conflict by dropping
- * the service, taking the application down for the length of the overlap. A
- * labels-mode worker therefore keeps the old destroy-then-create path, and
- * switching it to `http` mode is what turns blue/green on.
- */
-export function supportsBlueGreen(worker: { routingMode?: string | null }): boolean {
-  return worker.routingMode === 'http';
-}
-
-/**
  * Whether the application pins its containers to specific host ports.
  *
  * Two generations cannot both bind the same host port, so an application that

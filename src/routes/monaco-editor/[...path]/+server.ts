@@ -24,10 +24,14 @@ const MIME_TYPES: Record<string, string> = {
  * deployment includes `data/.secrets.json` (the ENCRYPTION_KEY) and the SQLite
  * database itself.
  */
-const ROOT = resolve(process.cwd(), 'node_modules', 'monaco-editor');
+const ROOT = resolve(process.cwd(), 'node_modules', 'monaco-editor', 'min', 'vs');
 
 export const GET: RequestHandler = async ({ params }) => {
-  const filePath = params.path;
+  const prefix = `${import.meta.env.MONACO_VERSION}/min/vs/`;
+  const versioned = params.path.startsWith(prefix);
+  // Old tabs may still request the unversioned path during an upgrade.
+  if (!versioned && !params.path.startsWith('min/vs/')) return new Response('Not Found', { status: 404 });
+  const filePath = params.path.slice(versioned ? prefix.length : 'min/vs/'.length);
   const absPath = resolve(join(ROOT, filePath));
 
   // Containment is checked after resolution, because that is the only point at
@@ -52,7 +56,7 @@ export const GET: RequestHandler = async ({ params }) => {
     return new Response(new Uint8Array(content), {
       headers: {
         'Content-Type': contentType,
-        'Cache-Control': 'public, max-age=31536000, immutable',
+        'Cache-Control': versioned ? 'public, max-age=31536000, immutable' : 'no-cache',
       },
     });
   } catch {

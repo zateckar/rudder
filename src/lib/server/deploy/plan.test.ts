@@ -3,7 +3,7 @@
  *
  * `createRouteAssigner` decides the hostname each container is reached on, and
  * that value is interpolated into ``Host(`…`)`` by
- * `generateTraefikLabelsForApp`. Traefik parses a rule as an expression, so the
+ * `generateTraefikConfigForApp`. Traefik parses a rule as an expression, so the
  * interior has to be a hostname and nothing else — which makes this function,
  * not the forms that write `applications.domain`, the place the guarantee has to
  * hold. The forms cannot vouch for a row they did not write.
@@ -273,9 +273,6 @@ describe('createRouteAssigner — entryPoints', () => {
   });
 
   test('the 443 router keeps the name it has always had', () => {
-    // No deployed application may see its router renamed by this feature: a
-    // labels-mode worker's configuration has to stay byte-identical until
-    // someone declares a second port.
     const routes = createRouteAssigner(ctxFor())('web', [
       { containerPort: 7070, hostPort: 31000 },
       { containerPort: 8080, hostPort: 31002 },

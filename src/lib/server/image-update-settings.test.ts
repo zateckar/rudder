@@ -197,7 +197,7 @@ describe('image update settings through application forms and configuration file
     }
   });
 
-  test('the edit form refuses a registry volume that belongs to another team', async () => {
+  test('both forms refuse a registry volume that belongs to another team', async () => {
     // The posted id was kept as is, so naming another team's volume made deploys
     // mount under its name and path, and a registry delete removed its row.
     const otherTeam = 'image-update-settings-other-team';
@@ -207,8 +207,9 @@ describe('image update settings through application forms and configuration file
     db.insert(volumes).values({ id: volumeId, name: 'theirs', containerPath: '/data', teamId: otherTeam,
       createdAt: now, updatedAt: now }).run();
     try {
-      const result: any = await edit({ volumeMounts: JSON.stringify([{ volumeId, containerPath: '/data' }]) });
-      expect(result?.status).toBe(400);
+      const volumeMounts = JSON.stringify([{ volumeId, containerPath: '/data' }]);
+      expect(await edit({ volumeMounts })).toMatchObject({ status: 400 });
+      expect(await create('image-update-foreign-mount', { volumeMounts })).toMatchObject({ status: 400 });
       expect(app().volumes ?? '').not.toContain(volumeId);
     } finally {
       db.delete(volumes).where(eq(volumes.id, volumeId)).run();

@@ -1,4 +1,4 @@
-import { and, asc, eq, exists, inArray, isNotNull, or } from 'drizzle-orm';
+import { and, asc, eq, exists, inArray, or } from 'drizzle-orm';
 import { db } from '#lib/db/index.ts';
 import { applications, containers, teamMembers, workers } from '#lib/db/schema.ts';
 import { AuthorizationError } from './auth';
@@ -30,13 +30,6 @@ export function networkApplicationsForWorker(workerId: string) {
     .orderBy(asc(applications.name), asc(applications.id)).all();
 }
 
-export function workerHasNetworkPolicies(worker: Worker): boolean {
-  return !!worker.networkPolicy || !!db.select({ id: applications.id }).from(applications)
-    .where(and(belongsToWorker(worker.id), or(
-      isNotNull(applications.adminNetworkPolicy), isNotNull(applications.teamNetworkPolicy),
-    ))).limit(1).get();
-}
-
 export function applicationNetworkWorkers(app: Pick<App, 'id' | 'workerId'>): Worker[] {
   const hosted = db.selectDistinct({ id: containers.workerId }).from(containers)
     .where(eq(containers.applicationId, app.id)).all();
@@ -46,7 +39,7 @@ export function applicationNetworkWorkers(app: Pick<App, 'id' | 'workerId'>): Wo
 }
 
 export function canEnforceNetworkPolicy(targets: Worker[]): boolean {
-  return targets.length > 0 && targets.every((worker) => worker.routingMode === 'http');
+  return targets.length > 0;
 }
 
 export async function networkPolicyStatus(targets: Worker[]) {
@@ -55,7 +48,7 @@ export async function networkPolicyStatus(targets: Worker[]) {
     try {
       const hash = await expectedRoutingHash(id);
       return !!db.select({ id: workers.id }).from(workers).where(and(
-        eq(workers.id, id), eq(workers.routingMode, 'http'), eq(workers.configAppliedHash, hash),
+        eq(workers.id, id), eq(workers.configAppliedHash, hash),
       )).get();
     } catch {
       return false;
@@ -116,9 +109,6 @@ export function saveWorkerNetworkPolicy(workerId: string, edit: NetworkPolicyVie
     const worker = db.select().from(workers).where(eq(workers.id, workerId)).get();
     if (!worker) throw new AuthorizationError('Worker not found', 404);
     checkVersion(worker.networkPolicy, edit.version);
-    if (edit.policy && worker.routingMode !== 'http') {
-      throw new AuthorizationError(CONTROL_PLANE_ROUTING_REQUIRED, 409);
-    }
     checkGeographicLocations(worker.networkPolicy, edit.policy);
     const result = networkPolicyView(edit.policy);
     if (result.version !== edit.version) {

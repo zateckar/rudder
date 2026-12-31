@@ -8,6 +8,7 @@
  * This replaces the SSH-based host metrics collection (host-metrics.ts).
  */
 import type { HostStats } from './host-metrics';
+import { readFileSync } from 'node:fs';
 import https from 'https';
 import http from 'http';
 import tls from 'tls';
@@ -26,7 +27,7 @@ interface MetricsWorker {
 function resolveCert(value: string): string | Buffer {
   // If it looks like a file path, read it; otherwise treat as PEM content
   if (value.startsWith('/') || value.startsWith('.')) {
-    return require('fs').readFileSync(value);
+    return readFileSync(value);
   }
   return value;
 }

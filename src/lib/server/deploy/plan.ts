@@ -15,10 +15,7 @@
  * `DeploymentPlan`. Everything after that happens once.
  *
  * Parsers are pure. They take no database, allocate nothing but host ports
- * (through an injected allocator), and decide nothing about Traefik labels —
- * they record *where* a container should be routed and leave stamping the
- * labels to the executor, which is the only thing that knows the worker's
- * routing mode.
+ * through an injected allocator and record routes for the control plane.
  */
 import type { MountIntent } from '../mounts';
 import type { PortAllocator } from '../ports';
@@ -79,14 +76,7 @@ export const MAX_ROUTES_PER_CONTAINER = ROUTE_ENTRYPOINTS.length;
 /**
  * Suffix distinguishing route `index`'s router and service from the 443 one.
  *
- * Empty for index 0, deliberately: the 443 router keeps the unsuffixed name it
- * has always had, so no deployed application sees its router renamed and a
- * labels-mode worker's configuration stays byte-identical until someone declares
- * a second port.
- *
- * The one definition of the rule. The route assigner names routers with it and
- * both routing generators re-derive service names from it, so a change here
- * cannot leave the two disagreeing about what a router is called.
+ * The primary route keeps its original name when extra ports are added.
  */
 export function routeKey(index: number): string {
   return index === 0 ? '' : `p${index}`;
@@ -110,12 +100,6 @@ export interface PlannedRoute {
    * DNS record and no extra certificate is needed for a second published port.
    */
   entryPoint: string;
-  /**
-   * False for replicas after the first. They add a server to the shared
-   * service so Traefik load-balances across them, but must not redefine the
-   * router — two routers with one `Host()` rule route arbitrarily.
-   */
-  definesRouter: boolean;
 }
 
 /** A container port and the host port Traefik reaches it on. */
@@ -174,7 +158,7 @@ export interface PlannedContainer {
   mounts: MountIntent[];
   /** DNS names siblings reach this container by. */
   aliases: string[];
-  /** Identity and user labels. Traefik labels are added by the executor. */
+  /** Identity and sanitized user labels. */
   labels: Record<string, string>;
   restartPolicy: string;
   command?: string[];
@@ -342,7 +326,6 @@ export function createRouteAssigner(ctx: PlanContext) {
       hostPort: binding.hostPort,
       containerPort: binding.containerPort,
       entryPoint: ROUTE_ENTRYPOINTS[index],
-      definesRouter: true,
     }));
   };
 }

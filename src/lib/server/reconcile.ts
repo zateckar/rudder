@@ -204,9 +204,8 @@ export function toObserved(raw: Container): ObservedContainer {
  * it.
  *
  * What is *not* in here matters more than what is. Routing — the domain, the
- * router name, the host port, the Traefik labels, the middleware chain, the rate
- * limit, the auth mode — is all excluded, because a worker in `http` routing mode
- * fetches that from the control plane on a five-second poll. Including it would
+ * router name, host port, middleware chain, rate limit and auth mode — is
+ * fetched separately every ten seconds. Including it would
  * make every rate-limit edit look like a container that needs replacing, which
  * is the redeploy 2-02 existed to abolish.
  *
@@ -242,10 +241,7 @@ export function specHash(planned: PlannedContainer): string {
     mounts: [...planned.mounts]
       .map((m) => JSON.stringify(m, Object.keys(m).sort()))
       .sort(),
-    // Identity and user labels only — the executor's Traefik labels are not in
-    // `planned.labels`, which is what keeps routing out of this hash. An
-    // application rename or a move between teams lands here, and both do need
-    // the container rebuilt.
+    // Identity and user labels affect the container itself. Routing does not.
     labels: Object.keys(planned.labels)
       .sort()
       .map((k) => `${k}=${planned.labels[k]}`),

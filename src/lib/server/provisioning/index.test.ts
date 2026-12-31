@@ -2,323 +2,16 @@ import { describe, expect, test } from 'bun:test';
 import {
   PLATFORM_IMAGES,
   generateProvisioningScript,
-  generateTraefikLabelsForApp,
   isPlainPathPrefix,
   renderGlobalOidcConfig,
-  type AppMiddlewareOptions,
   type AppTokenForwarding,
 } from './index';
 
-const OIDC_CONFIG: NonNullable<AppMiddlewareOptions['authConfig']> = {
-  providerURL: 'https://idp.example.com',
-  clientID: 'shop-client',
-  clientSecret: 'shop-secret',
-  sessionEncryptionKey: 'a'.repeat(32),
+const controlPlane = {
+  endpoint: 'https://rudder.example.com/x',
+  appsecEndpoint: 'https://rudder.example.com/a',
+  token: 'deadbeef',
 };
-
-/** Middleware chain the router ends up with, in order. */
-function chain(labels: Record<string, string>, router = 'shop-secure'): string[] {
-  const value = labels[`traefik.http.routers.${router}.middlewares`];
-  return value ? value.split(',') : [];
-}
-
-describe('generateTraefikLabelsForApp — routing', () => {
-  test('emits an HTTPS router, service and websocket router', () => {
-    const labels = generateTraefikLabelsForApp('shop', 'shop.example.com', 31000);
-
-    expect(labels['traefik.enable']).toBe('true');
-    expect(labels['traefik.http.routers.shop-secure.rule']).toBe('Host(`shop.example.com`)');
-    expect(labels['traefik.http.routers.shop-secure.entrypoints']).toBe('websecure');
-    expect(labels['traefik.http.routers.shop-secure.tls.certresolver']).toBe('letsencrypt');
-    expect(labels['traefik.http.services.shop.loadbalancer.server.url']).toBe('http://127.0.0.1:31000');
-    expect(labels['traefik.http.routers.shop-secure-ws.rule']).toContain('Upgrade');
-  });
-
-  test('router names derive from the app name the same way hostnames do', () => {
-    const labels = generateTraefikLabelsForApp('My Shop', 'my-shop.example.com', 31000);
-    expect(labels['traefik.http.routers.my-shop-secure.rule']).toBe('Host(`my-shop.example.com`)');
-  });
-
-  test('omits the websocket router when disabled', () => {
-    const labels = generateTraefikLabelsForApp('shop', 'shop.example.com', 31000, false);
-    expect(labels['traefik.http.routers.shop-secure-ws.rule']).toBeUndefined();
-  });
-
-  test('adds health check settings only when a path is given', () => {
-    const without = generateTraefikLabelsForApp('shop', 'shop.example.com', 31000);
-    expect(without['traefik.http.services.shop.loadbalancer.healthcheck.path']).toBeUndefined();
-
-    const withPath = generateTraefikLabelsForApp('shop', 'shop.example.com', 31000, true, {
-      healthCheckPath: '/health',
-    });
-    expect(withPath['traefik.http.services.shop.loadbalancer.healthcheck.path']).toBe('/health');
-  });
-});
-
-describe('generateTraefikLabelsForApp — several published ports', () => {
-  /** versitygw's shape: a web UI on 443, the S3 API on 1443. */
-  const ROUTES = [
-    { key: '', entryPoint: 'websecure', hostPort: 31000 },
-    { key: 'p1', entryPoint: 'websecure-1', hostPort: 31001 },
-  ];
-
-  test('a bare port is still the 443 route and nothing else', () => {
-    // Every caller used this shape before extra entryPoints existed. A
-    // single-route application's labels have to stay byte-identical or every
-    // deployed application's routing changes underneath it.
-    const bare = generateTraefikLabelsForApp('shop', 'shop.example.com', 31000, true, {
-      rateLimitAvg: 10,
-    });
-    const explicit = generateTraefikLabelsForApp(
-      'shop',
-      'shop.example.com',
-      [{ key: '', entryPoint: 'websecure', hostPort: 31000 }],
-      true,
-      { rateLimitAvg: 10 },
-    );
-    expect(bare).toEqual(explicit);
-  });
-
-  test('emits a router and a service per route, on its own entryPoint', () => {
-    const labels = generateTraefikLabelsForApp('shop', 'shop.example.com', ROUTES);
-
-    expect(labels['traefik.http.routers.shop-secure.entrypoints']).toBe('websecure');
-    expect(labels['traefik.http.routers.shop-p1-secure.entrypoints']).toBe('websecure-1');
-    // Same hostname: one DNS record, one certificate.
-    expect(labels['traefik.http.routers.shop-p1-secure.rule']).toBe('Host(`shop.example.com`)');
-    expect(labels['traefik.http.routers.shop-p1-secure.tls.certresolver']).toBe('letsencrypt');
-    // Each points at its own backend.
-    expect(labels['traefik.http.services.shop.loadbalancer.server.url']).toBe('http://127.0.0.1:31000');
-    expect(labels['traefik.http.services.shop-p1.loadbalancer.server.url']).toBe('http://127.0.0.1:31001');
-    expect(labels['traefik.http.routers.shop-p1-secure.service']).toBe('shop-p1');
-  });
-
-  test('the WAF, the headers and the rate limit are on every route', () => {
-    // The claim that the extra ports are not a way around Traefik. If this
-    // breaks, opening 1443-4443 becomes exactly the hole the firewall exists to
-    // prevent.
-    const labels = generateTraefikLabelsForApp('shop', 'shop.example.com', ROUTES, true, {
-      rateLimitAvg: 10,
-    });
-    for (const router of ['shop-secure', 'shop-p1-secure']) {
-      expect(chain(labels, router)).toContain('crowdsec@file');
-      expect(chain(labels, router)).toContain('security-headers@file');
-      expect(chain(labels, router)).toContain('shop-ratelimit@docker');
-    }
-  });
-
-  test('OIDC is on 443 and on nothing else', () => {
-    // Deliberate, not an omission: OIDC is an interactive browser redirect and
-    // the extra ports carry machine traffic — an S3 client cannot follow one, so
-    // attaching it there would make the port unusable rather than protected.
-    const labels = generateTraefikLabelsForApp(
-      'shop',
-      'shop.example.com',
-      ROUTES,
-      true,
-      undefined,
-      true,
-    );
-    expect(chain(labels, 'shop-secure')).toContain('global-oidc@file');
-    expect(chain(labels, 'shop-p1-secure')).not.toContain('global-oidc@file');
-    // The WebSocket router follows the 443 route, chain included.
-    expect(chain(labels, 'shop-secure-ws')).toEqual(chain(labels, 'shop-secure'));
-  });
-
-  test('per-application OIDC is on 443 only too', () => {
-    const labels = generateTraefikLabelsForApp('shop', 'shop.example.com', ROUTES, true, {
-      authType: 'oidc',
-      authConfig: OIDC_CONFIG,
-    });
-    expect(chain(labels, 'shop-secure')).toContain('shop-oidc@docker');
-    expect(chain(labels, 'shop-p1-secure')).not.toContain('shop-oidc@docker');
-  });
-
-  test('the health check probes the 443 service alone', () => {
-    // One path for the whole application. Probing the web UI's health path
-    // against the S3 API would 404, and Traefik would take that port down for a
-    // reason that has nothing to do with it.
-    const labels = generateTraefikLabelsForApp('shop', 'shop.example.com', ROUTES, true, {
-      healthCheckPath: '/health',
-    });
-    expect(labels['traefik.http.services.shop.loadbalancer.healthcheck.path']).toBe('/health');
-    expect(labels['traefik.http.services.shop-p1.loadbalancer.healthcheck.path']).toBeUndefined();
-  });
-
-  test('no second WebSocket router', () => {
-    const labels = generateTraefikLabelsForApp('shop', 'shop.example.com', ROUTES);
-    expect(labels['traefik.http.routers.shop-p1-secure-ws.rule']).toBeUndefined();
-  });
-});
-
-describe('generateTraefikLabelsForApp — middleware chain', () => {
-  test('puts the WAF first, before anything can answer the request', () => {
-    const labels = generateTraefikLabelsForApp('shop', 'shop.example.com', 31000);
-    expect(chain(labels)).toEqual(['crowdsec@file', 'security-headers@file']);
-  });
-
-  test('appends global OIDC when the worker has it', () => {
-    const labels = generateTraefikLabelsForApp('shop', 'shop.example.com', 31000, true, undefined, true);
-    expect(chain(labels)).toEqual(['crowdsec@file', 'security-headers@file', 'global-oidc@file']);
-  });
-
-  test('authType "none" opts an app out of global OIDC', () => {
-    const labels = generateTraefikLabelsForApp('shop', 'shop.example.com', 31000, true, { authType: 'none' }, true);
-    expect(chain(labels)).not.toContain('global-oidc@file');
-  });
-
-  test('useGlobalAuth false opts an app out of global OIDC', () => {
-    const labels = generateTraefikLabelsForApp('shop', 'shop.example.com', 31000, true, { useGlobalAuth: false }, true);
-    expect(chain(labels)).not.toContain('global-oidc@file');
-  });
-
-  test('per-app OIDC replaces global OIDC rather than stacking with it', () => {
-    const labels = generateTraefikLabelsForApp('shop', 'shop.example.com', 31000, true, {
-      authType: 'oidc',
-      authConfig: OIDC_CONFIG,
-    }, true);
-
-    expect(chain(labels)).not.toContain('global-oidc@file');
-    expect(chain(labels)).toContain('shop-oidc@docker');
-  });
-
-  test('rate limiting sits after the WAF and before auth', () => {
-    const labels = generateTraefikLabelsForApp('shop', 'shop.example.com', 31000, true, {
-      rateLimitAvg: 10,
-    }, true);
-
-    expect(chain(labels)).toEqual([
-      'crowdsec@file',
-      'security-headers@file',
-      'shop-ratelimit@docker',
-      'global-oidc@file',
-    ]);
-    expect(labels['traefik.http.middlewares.shop-ratelimit.ratelimit.average']).toBe('10');
-    expect(labels['traefik.http.middlewares.shop-ratelimit.ratelimit.burst']).toBe('20');
-  });
-
-  test('the websocket router carries the same chain as the main one', () => {
-    // Its rule matches on two request headers any client can send, so a chain
-    // that skipped authentication here made `Connection: Upgrade` a bypass.
-    const labels = generateTraefikLabelsForApp('shop', 'shop.example.com', 31000, true, {
-      rateLimitAvg: 10,
-      authType: 'oidc',
-      authConfig: OIDC_CONFIG,
-    }, true);
-
-    expect(chain(labels, 'shop-secure-ws')).toEqual(chain(labels));
-  });
-
-  test('the websocket router authenticates under global OIDC too', () => {
-    // The old filter matched any middleware whose name contained `-oidc`, which
-    // caught `global-oidc@file` as well as the per-app one.
-    const labels = generateTraefikLabelsForApp('shop', 'shop.example.com', 31000, true, undefined, true);
-    expect(chain(labels, 'shop-secure-ws')).toContain('global-oidc@file');
-  });
-
-  test('a public app leaves the websocket router unauthenticated', () => {
-    // Opting out of auth still has to mean opting out on both routers.
-    const labels = generateTraefikLabelsForApp('shop', 'shop.example.com', 31000, true, {
-      authType: 'none',
-    }, true);
-    expect(chain(labels, 'shop-secure-ws')).toEqual(['crowdsec@file', 'security-headers@file']);
-  });
-});
-
-describe('generateTraefikLabelsForApp — per-app OIDC plugin config', () => {
-  const prefix = 'traefik.http.middlewares.shop-oidc.plugin.traefik-oidc-auth';
-
-  function oidcLabels(extra: Partial<typeof OIDC_CONFIG> = {}) {
-    return generateTraefikLabelsForApp('shop', 'shop.example.com', 31000, true, {
-      authType: 'oidc',
-      authConfig: { ...OIDC_CONFIG, ...extra },
-    });
-  }
-
-  test('reduces a discovery URL to the issuer, as the worker-level config does', () => {
-    // Per-app OIDC is stored as an opaque JSON blob rather than a column, so
-    // this render is the only place the value can be corrected.
-    const labels = oidcLabels({
-      providerURL: 'https://idp.example.com/realms/x/.well-known/openid-configuration',
-    });
-    expect(labels[`${prefix}.Provider.Url`]).toBe('https://idp.example.com/realms/x');
-  });
-
-  test('uses the traefik-oidc-auth key path and PascalCase options', () => {
-    const labels = oidcLabels();
-    expect(labels[`${prefix}.Provider.Url`]).toBe('https://idp.example.com');
-    expect(labels[`${prefix}.Provider.ClientId`]).toBe('shop-client');
-    expect(labels[`${prefix}.Provider.UsePkce`]).toBe('true');
-    expect(labels[`${prefix}.Secret`]).toHaveLength(32);
-  });
-
-  test('defaults to a relative callback on the app s own host', () => {
-    // Per-app OIDC must NOT use the worker's shared auth.<base> callback: that
-    // host carries the global middleware and a different client registration.
-    expect(oidcLabels()[`${prefix}.CallbackUri`]).toBe('/oidc/callback');
-  });
-
-  test('honours an explicit callback path', () => {
-    expect(oidcLabels({ callbackURL: '/custom/cb' })[`${prefix}.CallbackUri`]).toBe('/custom/cb');
-  });
-
-  test('sets a seven-day cookie and requests offline access with default or custom scopes', () => {
-    const defaults = oidcLabels();
-    expect(defaults[`${prefix}.SessionCookie.MaxAge`]).toBe('604800');
-    expect(defaults[`${prefix}.Scopes[0]`]).toBe('openid');
-    expect(defaults[`${prefix}.Scopes[1]`]).toBe('profile');
-    expect(defaults[`${prefix}.Scopes[2]`]).toBe('email');
-    expect(defaults[`${prefix}.Scopes[3]`]).toBe('offline_access');
-
-    const custom = oidcLabels({ scopes: ['openid', 'groups'] });
-    expect(custom[`${prefix}.Scopes[1]`]).toBe('groups');
-    expect(custom[`${prefix}.Scopes[2]`]).toBe('offline_access');
-    const explicit = oidcLabels({ scopes: ['openid', 'offline_access'] });
-    expect(explicit[`${prefix}.Scopes[2]`]).toBeUndefined();
-  });
-
-  test('re-checks claims on every request', () => {
-    // Without this, a session minted before a claim changed keeps its access.
-    expect(oidcLabels()[`${prefix}.Authorization.CheckOnEveryRequest`]).toBe('true');
-  });
-
-  test('maps allowedUsers onto an email claim assertion', () => {
-    const labels = oidcLabels({ allowedUsers: ['a@x.com', 'b@x.com'] });
-    expect(labels[`${prefix}.Authorization.AssertClaims[0].Name`]).toBe('email');
-    expect(labels[`${prefix}.Authorization.AssertClaims[0].AnyOf[0]`]).toBe('a@x.com');
-    expect(labels[`${prefix}.Authorization.AssertClaims[0].AnyOf[1]`]).toBe('b@x.com');
-  });
-
-  test('emits no claim assertion when no users are listed', () => {
-    expect(oidcLabels()[`${prefix}.Authorization.AssertClaims[0].Name`]).toBeUndefined();
-  });
-
-  test('maps excludedURLs onto a single bypass rule', () => {
-    const labels = oidcLabels({ excludedURLs: ['/health', '/public'] });
-    expect(labels[`${prefix}.BypassAuthenticationRule`]).toBe(
-      'PathPrefix(`/health`) || PathPrefix(`/public`)'
-    );
-  });
-
-  test('drops an exclusion path that would close the matcher and add rule logic', () => {
-    // Each path lands inside a backtick-quoted PathPrefix(). A backtick in the
-    // value ends the matcher, so this turned "exclude one path" into "bypass
-    // authentication for every GET".
-    const labels = oidcLabels({
-      excludedURLs: ['/health', '/x`) || Method(`GET'],
-    });
-    const rule = labels[`${prefix}.BypassAuthenticationRule`];
-    expect(rule).toBe('PathPrefix(`/health`)');
-    expect(rule).not.toContain('Method');
-  });
-
-  test('emits no bypass rule at all when every path is rejected', () => {
-    // Rather than an empty `PathPrefix()`, which Traefik would reject and take
-    // the whole middleware down with it.
-    const labels = oidcLabels({ excludedURLs: ['not-absolute', '/a b'] });
-    expect(labels[`${prefix}.BypassAuthenticationRule`]).toBeUndefined();
-  });
-});
 
 describe('isPlainPathPrefix', () => {
   test('accepts ordinary absolute paths', () => {
@@ -591,67 +284,13 @@ describe('token forwarding', () => {
     expect(Object.keys(doc.http.middlewares)).toEqual(['global-oidc']);
   });
 
-  test('the router still names the middleware the renderer defined', () => {
-    const labels = generateTraefikLabelsForApp('shop', 'shop.example.com', 3000, true, {
-      tokenHeaders: { idTokenHeader: 'X-Id' },
-    }, true);
-    expect(labels['traefik.http.routers.shop-secure.middlewares']).toContain('shop-oidc-tokens@file');
-    expect(labels['traefik.http.routers.shop-secure.middlewares']).not.toContain('global-oidc@file');
-  });
-
-  test('an application that asked for nothing keeps the shared middleware', () => {
-    const labels = generateTraefikLabelsForApp('shop', 'shop.example.com', 3000, true, {}, true);
-    expect(labels['traefik.http.routers.shop-secure.middlewares']).toContain('global-oidc@file');
-    expect(labels['traefik.http.routers.shop-secure.middlewares']).not.toContain('-oidc-tokens');
-  });
-
-  test('a public application gets neither, however its headers are set', () => {
-    const labels = generateTraefikLabelsForApp('shop', 'shop.example.com', 3000, true, {
-      authType: 'none',
-      tokenHeaders: { idTokenHeader: 'X-Id' },
-    }, true);
-    expect(labels['traefik.http.routers.shop-secure.middlewares']).not.toContain('oidc');
-  });
-
-  test('per-application OIDC wins: there is no worker session to describe', () => {
-    const labels = generateTraefikLabelsForApp('shop', 'shop.example.com', 3000, true, {
-      authType: 'oidc',
-      authConfig: {
-        providerURL: 'https://idp.example.com',
-        clientID: 'c',
-        clientSecret: 's',
-        sessionEncryptionKey: 'a'.repeat(32),
-      },
-      tokenHeaders: { idTokenHeader: 'X-Id' },
-    }, true);
-    const chain = labels['traefik.http.routers.shop-secure.middlewares'];
-    expect(chain).toContain('shop-oidc@docker');
-    expect(chain).not.toContain('shop-oidc-tokens');
-    expect(chain).not.toContain('global-oidc@file');
-  });
-
-  test('the WebSocket router carries the same middleware as the main one', () => {
-    // Two request headers must not be a way to skip authentication — or, here,
-    // to reach the application without the identity the copy adds.
-    const labels = generateTraefikLabelsForApp('shop', 'shop.example.com', 3000, true, {
-      tokenHeaders: { idTokenHeader: 'X-Id' },
-    }, true);
-    expect(labels['traefik.http.routers.shop-secure-ws.middlewares']).toBe(
-      labels['traefik.http.routers.shop-secure.middlewares'],
-    );
-  });
 });
 
 describe('generateProvisioningScript', () => {
   const script = generateProvisioningScript('worker-1', {
+    controlPlane,
     baseDomain: 'apps.example.com',
     bouncerKey: 'bouncer-key',
-    oidcConfig: {
-      providerURL: 'https://idp.example.com',
-      clientID: 'rudder-worker',
-      clientSecret: 's3cr3t',
-      secret: 'a'.repeat(32),
-    },
     sshPort: 2222,
   });
 
@@ -659,29 +298,14 @@ describe('generateProvisioningScript', () => {
     expect(script).not.toMatch(/\{\{[A-Z][A-Z0-9_]*\}\}/);
   });
 
-  test('the global-oidc.yml it writes carries the per-application middlewares', () => {
-    // Provisioning records the worker as applied, so the file it writes has to
-    // contain every middleware the routers will name. Omitting them left a
-    // re-provisioned labels-mode worker 404ing its token-forwarding apps, with
-    // nothing to indicate the push was incomplete.
-    const withTokens = generateProvisioningScript('worker-1', {
-      baseDomain: 'apps.example.com',
-      oidcConfig: {
-        providerURL: 'https://idp.example.com',
-        clientID: 'rudder-worker',
-        clientSecret: 's3cr3t',
-        secret: 'a'.repeat(32),
-      },
-      oidcTokenApps: [{ routerBase: 'shop', idTokenHeader: 'X-Id' }],
-    });
-    const yml = (source: string) =>
-      Buffer.from(
-        source.match(/echo "([^"]*)" \| base64 -d > \/etc\/traefik\/dynamic\/global-oidc\.yml/)![1],
-        'base64',
-      ).toString();
-
-    expect(yml(withTokens)).toContain('shop-oidc-tokens:');
-    expect(yml(script)).not.toContain('-oidc-tokens:');
+  test('removes obsolete OIDC files without deleting the last routing snapshot', () => {
+    expect(script).toContain('rm -f /etc/traefik/dynamic/global-oidc.yml');
+    expect(script).not.toMatch(/rm .*routes\.yml/);
+    const fetch = script.indexOf('if /usr/local/bin/rudder-traefik-config.sh; then');
+    const clear = script.indexOf('rm -f /var/lib/rudder/routing-fetch.json');
+    expect(clear).toBeGreaterThan(0);
+    expect(fetch).toBeGreaterThan(clear);
+    expect(script.indexOf('systemctl enable --now rudder-traefik-config.timer')).toBeGreaterThan(fetch);
   });
 
   test('the WAF middleware does not refuse traffic when AppSec cannot answer', () => {
@@ -712,28 +336,8 @@ describe('generateProvisioningScript', () => {
   });
 
   describe('worker identity token', () => {
-    // The credential /api/workers/register uses to tell which worker is calling.
-    // It has to be planted in both routing modes: that endpoint serves both, and
-    // only minting it for http-mode workers left every default worker unable to
-    // ever register.
-    test('is written in labels mode, where there is no routing config at all', () => {
-      const labels = generateProvisioningScript('worker-1', {
-        baseDomain: 'apps.example.com',
-        workerToken: 'deadbeef',
-      });
-
-      expect(labels).toContain('WORKER_TOKEN=deadbeef');
-      expect(labels).toContain('/etc/rudder/worker.env');
-      // And not via traefik-config.env, which a labels-mode run deletes.
-      expect(labels).toContain('rm -f /etc/rudder/traefik-config.env');
-    });
-
-    test('is written in http mode too, alongside the routing config', () => {
-      const http = generateProvisioningScript('worker-1', {
-        baseDomain: 'apps.example.com',
-        workerToken: 'deadbeef',
-        routingConfig: { endpoint: 'https://rudder.example.com/x', token: 'deadbeef' },
-      });
+    test('registration and routing use the same token', () => {
+      const http = script;
 
       expect(http).toContain('WORKER_TOKEN=deadbeef');
       const env = Buffer.from(
@@ -744,21 +348,14 @@ describe('generateProvisioningScript', () => {
     });
 
     test('is kept out of a world-readable file', () => {
-      const labels = generateProvisioningScript('worker-1', { workerToken: 'deadbeef' });
-      expect(labels).toContain('chmod 600 /etc/rudder/worker.env');
+      expect(script).toContain('chmod 600 /etc/rudder/worker.env');
     });
   });
 
   describe('control-plane Basic credentials', () => {
     const withBasic = (basicUser?: string | null, basicPassword?: string | null) =>
       generateProvisioningScript('worker-1', {
-        workerToken: 'deadbeef',
-        routingConfig: {
-          endpoint: 'https://rudder.example.com/x',
-          token: 'deadbeef',
-          basicUser,
-          basicPassword,
-        },
+        controlPlane: { ...controlPlane, basicUser, basicPassword },
       });
 
     /** The traefik-config.env the script writes, decoded. */
@@ -839,6 +436,16 @@ describe('generateProvisioningScript', () => {
     return blobIn(script, target);
   }
 
+  test('Traefik uses only the file provider and has no Podman socket', () => {
+    const config = Bun.YAML.parse(blobIn(script, '/etc/traefik/traefik.yml')) as any;
+    const unit = blobIn(script, '/etc/systemd/system/traefik-container.service');
+    expect(config.providers.file.watch).toBe(true);
+    expect(config.providers.docker).toBeUndefined();
+    expect(unit).not.toMatch(/podman\.sock|docker\.sock|podman-api-socket.service/);
+    expect(unit).toContain('/etc/traefik/dynamic:/etc/traefik/dynamic:ro,z');
+    expect(unit).not.toContain('{{');
+  });
+
   test('observes only the out-of-band AppSec scenario before evaluating default profiles', () => {
     const encoded = script.match(/echo "([A-Za-z0-9+/=]+)" \| base64 -d &&\n\s*\{ \[ ! -s "\$profiles"/)?.[1];
     expect(encoded).toBeDefined();
@@ -907,34 +514,15 @@ describe('generateProvisioningScript', () => {
       expect(baseline).toContain('RemoveOutBandRuleByID(920420)');
     });
 
-    test('the fetch timer is installed in labels mode too', () => {
-      // Which CRS rules an application is exempt from has nothing to do with
-      // how Traefik learns its routes. Gating this on http mode would leave
-      // every default worker unable to ever apply an exclusion.
-      const labels = generateProvisioningScript('worker-1', {
-        baseDomain: 'apps.example.com',
-        workerToken: 'deadbeef',
-        appsecConfig: { endpoint: 'https://rudder.example.com/a', token: 'deadbeef' },
-      });
-      expect(labels).not.toContain('CONFIG_ENDPOINT=https');
-      expect(labels).toContain('systemctl enable --now rudder-appsec-config.timer');
+    test('AppSec fetches with the worker credential', () => {
+      expect(script).toContain('systemctl enable --now rudder-appsec-config.timer');
       const env = Buffer.from(
-        labels.match(/echo "([^"]*)" \| base64 -d > \/etc\/rudder\/appsec-config\.env/)![1],
+        script.match(/echo "([^"]*)" \| base64 -d > \/etc\/rudder\/appsec-config\.env/)![1],
         'base64',
       ).toString();
       expect(env).toContain("APPSEC_ENDPOINT='https://rudder.example.com/a'");
-    });
-
-    test('the token it plants is not world-readable', () => {
-      const withEndpoint = generateProvisioningScript('worker-1', {
-        appsecConfig: { endpoint: 'https://rudder.example.com/a', token: 'deadbeef' },
-      });
-      expect(withEndpoint).toContain('chmod 600 /etc/rudder/appsec-config.env');
-    });
-
-    test('no endpoint disables the timer rather than leaving it fetching nothing', () => {
-      const none = generateProvisioningScript('worker-1', { baseDomain: 'apps.example.com' });
-      expect(none).toContain('systemctl disable --now rudder-appsec-config.timer');
+      expect(env).toContain("APPSEC_TOKEN='deadbeef'");
+      expect(script).toContain('chmod 600 /etc/rudder/appsec-config.env');
     });
   });
 
@@ -987,7 +575,7 @@ describe('generateProvisioningScript', () => {
       // /containers/create` with a privileged bind mount of `/` is host
       // takeover. It cannot be secured in place, because Traefik binds
       // tls.options to a router's SNI and a catch-all has no host to bind to.
-      const noDomain = generateProvisioningScript('worker-1', { bouncerKey: 'k' });
+      const noDomain = generateProvisioningScript('worker-1', { controlPlane, bouncerKey: 'k' });
 
       // The blob is empty, so the guard around the write is not taken and the
       // stale file from any earlier run is removed instead.
@@ -1000,7 +588,7 @@ describe('generateProvisioningScript', () => {
       // This line was unconditional, so the operator was told the Podman API was
       // "secured with mTLS client certificate authentication" on exactly the
       // runs where it was not secured at all.
-      const noDomain = generateProvisioningScript('worker-1', { bouncerKey: 'k' });
+      const noDomain = generateProvisioningScript('worker-1', { controlPlane, bouncerKey: 'k' });
       expect(noDomain).toContain('Podman API NOT published');
     });
   });
@@ -1040,26 +628,13 @@ describe('generateProvisioningScript', () => {
 
   test('falls back to port 22 when none is given', () => {
     const noPort = generateProvisioningScript('worker-1', {
+      controlPlane,
       baseDomain: 'apps.example.com',
       bouncerKey: 'bouncer-key',
     });
     expect(noPort).toContain('local SSH_PORT="22"');
   });
 
-  const EMPTY_OIDC_BLOB = 'echo "" | base64 -d > /etc/traefik/dynamic/global-oidc.yml';
-
-  test('writes the global OIDC middleware when OIDC is configured', () => {
-    expect(script).not.toContain(EMPTY_OIDC_BLOB);
-  });
-
-  test('omits the global OIDC middleware when OIDC is not configured', () => {
-    const noOidc = generateProvisioningScript('worker-1', {
-      baseDomain: 'apps.example.com',
-      bouncerKey: 'bouncer-key',
-    });
-    expect(noOidc).toContain(EMPTY_OIDC_BLOB);
-    expect(noOidc).not.toMatch(/\{\{[A-Z][A-Z0-9_]*\}\}/);
-  });
 
   // ── Patching, pinning and patch reporting (2-05) ──────────────────────────
 
@@ -1075,6 +650,7 @@ describe('generateProvisioningScript', () => {
 
   test('the flag turns installation off while still reporting what is pending', () => {
     const noUpdates = generateProvisioningScript('worker-1', {
+      controlPlane,
       baseDomain: 'apps.example.com',
       bouncerKey: 'bouncer-key',
       applyUpdates: false,
@@ -1133,12 +709,13 @@ describe('generateProvisioningScript', () => {
     expect(services).not.toMatch(/crowdsec\.db|fuser -k/);
   });
 
-  test('an unreachable GitHub does not silently downgrade a plugin', () => {
+  test('OIDC uses a reviewed release without downgrading an existing worker', () => {
+    expect(script).toContain('OIDC_VERSION=v0.25.1');
+    expect(script).not.toContain('releases/latest');
     // The old fallback replaced whatever was installed with a hardcoded older
     // version — a security control moving backwards with nothing in the log.
     expect(script).toContain('keeping the installed version');
     expect(script).toContain('refusing to continue');
-    expect(script).not.toContain('get_latest_github_tag "maxlerebourg/crowdsec-bouncer-traefik-plugin" "v1.6.0"');
   });
 
   test('containers with a restart policy come back after the worker reboots', () => {
@@ -1292,6 +869,7 @@ describe('generateProvisioningScript', () => {
     // exactly the shape that missed 1443-4443 when they were added.
     for (const sshPort of [22, 443, 2443, 2222]) {
       const rendered = generateProvisioningScript('worker-1', {
+        controlPlane,
         bouncerKey: 'k',
         baseDomain: 'example.com',
         sshPort,
@@ -1306,19 +884,4 @@ describe('generateProvisioningScript', () => {
     }
   });
 
-  test('omits it when the worker has no base domain to build a callback host from', () => {
-    // Without a base domain there is no auth.<base> callback host, so the
-    // middleware could not be built — shipping a broken one would make Traefik
-    // discard the whole dynamic file.
-    const noDomain = generateProvisioningScript('worker-1', {
-      bouncerKey: 'bouncer-key',
-      oidcConfig: {
-        providerURL: 'https://idp.example.com',
-        clientID: 'rudder-worker',
-        clientSecret: 's3cr3t',
-        secret: 'a'.repeat(32),
-      },
-    });
-    expect(noDomain).toContain(EMPTY_OIDC_BLOB);
-  });
 });

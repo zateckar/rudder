@@ -1,8 +1,6 @@
 import { json } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
-import { db } from '#lib/db/index.ts';
-import { containers } from '#lib/db/schema.ts';
-import { eq } from 'drizzle-orm';
+import { buildWorkerDynamicConfig, dashboardRoutes } from '#lib/server/traefik-config.ts';
 import { withPodman } from '#lib/server/podman-client.ts';
 import { requireWorker, route } from '#lib/server/auth.ts';
 import type { PodmanClient } from '#lib/server/podman.ts';
@@ -59,41 +57,16 @@ export const GET: RequestHandler = route(async (event) => {
 
       traefikStaticConfig = await restExec(client, 'traefik', ['cat', '/etc/traefik/traefik.yml']);
 
-      const dynamicList = await restExec(client, 'traefik', ['ls', '/etc/traefik/dynamic/']);
-      for (const file of dynamicList.split('\n').filter(Boolean)) {
+      // routes.yml, global-oidc.yml and crowdsec.yml can contain credentials.
+      // Only request the known management routes for the raw configuration view.
+      for (const file of ['routing-admin.yml', 'podman-api.yml', 'metrics.yml']) {
         const content = await restExec(client, 'traefik', ['cat', `/etc/traefik/dynamic/${file}`]);
         if (content) traefikDynamicConfigs[file] = content;
       }
     });
   }
 
-  // Routing rules as Rudder recorded them, for comparison with what Traefik
-  // actually loaded above.
-  const dbContainers = await db
-    .select({ name: containers.name, labels: containers.labels })
-    .from(containers)
-    .where(eq(containers.workerId, workerId))
-    .all();
-
-  const routes: Array<{ app: string; rule: string; entrypoint: string; service: string }> = [];
-  for (const c of dbContainers) {
-    if (!c.labels) continue;
-    try {
-      const labels: Record<string, string> = JSON.parse(c.labels);
-      for (const [key, val] of Object.entries(labels)) {
-        if (!key.includes('traefik.http.routers.') || !key.endsWith('.rule')) continue;
-        const routerName = key.replace('traefik.http.routers.', '').replace('.rule', '');
-        routes.push({
-          app: c.name,
-          rule: val,
-          entrypoint: labels[`traefik.http.routers.${routerName}.entrypoints`] || '—',
-          service: labels[`traefik.http.routers.${routerName}.service`] || '—',
-        });
-      }
-    } catch {
-      // Unparseable label blob — nothing to report for this container.
-    }
-  }
+  const routes = dashboardRoutes(await buildWorkerDynamicConfig(workerId));
 
   // Narrowed for the same reason as the CrowdSec tab: Traefik's Config.Env
   // carries the CrowdSec bouncer key it was provisioned with.

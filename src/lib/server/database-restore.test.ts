@@ -2,10 +2,10 @@ import { afterEach, describe, expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { drizzle } from 'drizzle-orm/bun-sqlite';
 import { migrate } from 'drizzle-orm/bun-sqlite/migrator';
-import { copyFileSync, cpSync, existsSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
-import { applyPendingDatabaseRestore, stageDatabaseRestore } from './database-restore';
+import { applyPendingDatabaseRestore, stageDatabaseRestoreStream } from './database-restore';
 import { resolveMigrationsDir } from './paths';
 
 const directories: string[] = [];
@@ -34,11 +34,15 @@ function ids(path: string) {
   finally { db.close(true); }
 }
 
+function stageDatabaseRestore(path: string, bytes: Uint8Array) {
+  return stageDatabaseRestoreStream(path, new Response(new Uint8Array(bytes)).body!, bytes.length);
+}
+
 describe('staged database restoration', () => {
-  test('leaves the open database and committed writes untouched until startup', () => {
+  test('leaves the open database and committed writes untouched until startup', async () => {
     const { path, live, bytes } = fixture();
     try {
-      stageDatabaseRestore(path, bytes);
+      await stageDatabaseRestore(path, bytes);
       expect(live.query('SELECT count(*) AS n FROM teams').get()).toEqual({ n: 2 });
       live.run("INSERT INTO teams (id,name,slug,created_at,updated_at) VALUES ('after-staging','after-staging','after-staging',0,0)");
     } finally { live.close(true); }
@@ -48,7 +52,7 @@ describe('staged database restoration', () => {
     expect(applyPendingDatabaseRestore(path)).toBe(false);
   });
 
-  test('recovery snapshot includes transactions left in WAL by an interrupted process', () => {
+  test('recovery snapshot includes transactions left in WAL by an interrupted process', async () => {
     const { path, live, bytes } = fixture();
     const interrupted = join(dirname(path), 'interrupted.db');
     try {
@@ -56,48 +60,48 @@ describe('staged database restoration', () => {
       copyFileSync(path, interrupted);
       copyFileSync(`${path}-wal`, `${interrupted}-wal`);
     } finally { live.close(true); }
-    stageDatabaseRestore(interrupted, bytes);
+    await stageDatabaseRestore(interrupted, bytes);
     expect(applyPendingDatabaseRestore(interrupted)).toBe(true);
     expect(ids(interrupted)).toEqual([{ id: 'backup' }]);
     expect(ids(`${interrupted}.pre-restore`)).toEqual([{ id: 'backup' }, { id: 'latest' }]);
   });
 
-  test('rejects an error document, truncated SQLite, and an unrelated SQLite database', () => {
+  test('rejects an error document, truncated SQLite, and an unrelated SQLite database', async () => {
     const { path, live } = fixture();
     live.close(true);
     for (const bytes of [Buffer.from('<Error>Forbidden</Error>'), Buffer.from('SQLite format 3\0')]) {
-      expect(() => stageDatabaseRestore(path, bytes)).toThrow();
+      await expect(stageDatabaseRestore(path, bytes)).rejects.toThrow();
       expect(existsSync(`${path}.restore-pending.json`)).toBe(false);
       expect(ids(path)).toEqual([{ id: 'backup' }, { id: 'latest' }]);
     }
     const unrelated = join(dirname(path), 'unrelated.db');
     const db = new Database(unrelated); db.run('CREATE TABLE unrelated (id TEXT)'); db.close(true);
-    expect(() => stageDatabaseRestore(path, readFileSync(unrelated))).toThrow('missing Rudder tables');
+    await expect(stageDatabaseRestore(path, readFileSync(unrelated))).rejects.toThrow('missing Rudder tables');
   });
 
-  test('does not overwrite a pending restore with a second request', () => {
+  test('does not overwrite a pending restore with a second request', async () => {
     const { path, live, bytes } = fixture(); live.close(true);
-    stageDatabaseRestore(path, bytes);
+    await stageDatabaseRestore(path, bytes);
     const marker = readFileSync(`${path}.restore-pending.json`, 'utf8');
-    expect(() => stageDatabaseRestore(path, bytes)).toThrow('already pending');
+    await expect(stageDatabaseRestore(path, bytes)).rejects.toThrow('already pending');
     expect(readFileSync(`${path}.restore-pending.json`, 'utf8')).toBe(marker);
     expect(applyPendingDatabaseRestore(path)).toBe(true);
   });
 
-  test('rejects a database with core table names but incompatible columns', () => {
+  test('rejects a database with core table names but incompatible columns', async () => {
     const { path, live } = fixture(); live.close(true);
     const unrelated = join(dirname(path), 'bad-layout.db');
     const db = new Database(unrelated);
     for (const table of ['users', 'teams', 'applications', 'workers']) db.run(`CREATE TABLE ${table} (id TEXT PRIMARY KEY)`);
     db.close(true);
-    expect(() => stageDatabaseRestore(path, readFileSync(unrelated))).toThrow();
+    await expect(stageDatabaseRestore(path, readFileSync(unrelated))).rejects.toThrow();
     expect(existsSync(`${path}.restore-pending.json`)).toBe(false);
     expect(ids(path)).toEqual([{ id: 'backup' }, { id: 'latest' }]);
   });
 
-  test('fails closed if the staged database is changed or disappears', () => {
+  test('fails closed if the staged database is changed or disappears', async () => {
     const { path, live, bytes } = fixture(); live.close(true);
-    stageDatabaseRestore(path, bytes);
+    await stageDatabaseRestore(path, bytes);
     const journal = JSON.parse(readFileSync(`${path}.restore-pending.json`, 'utf8'));
     const candidate = join(dirname(path), journal.candidate);
     writeFileSync(candidate, 'modified');
@@ -107,9 +111,9 @@ describe('staged database restoration', () => {
     expect(() => applyPendingDatabaseRestore(path)).toThrow('replacement cannot be verified');
   });
 
-  test('resumes prepared replacement without overwriting its recovery snapshot', () => {
+  test('resumes prepared replacement without overwriting its recovery snapshot', async () => {
     const { path, live, bytes } = fixture(); live.close(true);
-    stageDatabaseRestore(path, bytes);
+    await stageDatabaseRestore(path, bytes);
     copyFileSync(path, `${path}.pre-restore`);
     const marker = `${path}.restore-pending.json`;
     const journal = JSON.parse(readFileSync(marker, 'utf8')); journal.phase = 'prepared';
@@ -119,9 +123,9 @@ describe('staged database restoration', () => {
     expect(ids(`${path}.pre-restore`)).toEqual([{ id: 'backup' }, { id: 'latest' }]);
   });
 
-  test('keeps the journal and candidate intact when post-migration validation fails', () => {
+  test('keeps the journal and candidate intact when post-migration validation fails', async () => {
     const { path, live, bytes } = fixture(); live.close(true);
-    stageDatabaseRestore(path, bytes);
+    await stageDatabaseRestore(path, bytes);
     const markerPath = `${path}.restore-pending.json`;
     const marker = readFileSync(markerPath, 'utf8');
     const candidate = join(dirname(path), JSON.parse(marker).candidate);
@@ -149,9 +153,9 @@ describe('staged database restoration', () => {
     expect(applyPendingDatabaseRestore(path)).toBe(true);
   });
 
-  test('recognizes a committed rename interrupted before journal cleanup', () => {
+  test('recognizes a committed rename interrupted before journal cleanup', async () => {
     const { path, live, bytes } = fixture(); live.close(true);
-    stageDatabaseRestore(path, bytes);
+    await stageDatabaseRestore(path, bytes);
     copyFileSync(path, `${path}.pre-restore`);
     const marker = `${path}.restore-pending.json`;
     const journal = JSON.parse(readFileSync(marker, 'utf8')); journal.phase = 'prepared';
@@ -162,9 +166,9 @@ describe('staged database restoration', () => {
     expect(existsSync(marker)).toBe(false);
   });
 
-  test('rejects journal paths outside the database directory', () => {
+  test('rejects journal paths outside the database directory', async () => {
     const { path, live, bytes } = fixture(); live.close(true);
-    stageDatabaseRestore(path, bytes);
+    await stageDatabaseRestore(path, bytes);
     const marker = `${path}.restore-pending.json`;
     const journal = JSON.parse(readFileSync(marker, 'utf8'));
     journal.candidate = `${basename(path)}.restore-../../other.db`;
@@ -172,4 +176,35 @@ describe('staged database restoration', () => {
     expect(() => applyPendingDatabaseRestore(path)).toThrow('Invalid database restore journal');
     expect(ids(path)).toEqual([{ id: 'backup' }, { id: 'latest' }]);
   });
+});
+
+test('interrupted or length-mismatched downloads leave no journal or partial database', async () => {
+  const { path, live, bytes } = fixture();
+  live.close(true);
+  const files = () => readdirSync(dirname(path)).sort();
+  const before = files();
+  for (const length of [bytes.length - 1, bytes.length + 1]) {
+    await expect(stageDatabaseRestoreStream(path, new Response(bytes).body!, length)).rejects.toThrow('length');
+    expect(files()).toEqual(before);
+  }
+  const interrupted = new ReadableStream<Uint8Array>({
+    start(controller) { controller.enqueue(bytes.subarray(0, 100)); },
+    pull(controller) { controller.error(new Error('interrupted')); },
+  });
+  await expect(stageDatabaseRestoreStream(path, interrupted)).rejects.toThrow('interrupted');
+  expect(files()).toEqual(before);
+});
+
+test('overlapping streams cannot overwrite an accepted restore', async () => {
+  const { path, live, bytes } = fixture();
+  live.close(true);
+  let stream!: ReadableStreamDefaultController<Uint8Array>;
+  const slow = stageDatabaseRestoreStream(path, new ReadableStream({ start(c) { stream = c; } }));
+  await stageDatabaseRestore(path, bytes);
+  const journal = readFileSync(path + '.restore-pending.json', 'utf8');
+  stream.enqueue(bytes);
+  stream.close();
+  await expect(slow).rejects.toThrow('already pending');
+  expect(readFileSync(path + '.restore-pending.json', 'utf8')).toBe(journal);
+  expect(readdirSync(dirname(path)).filter(file => file.endsWith('.db') && file.includes('.restore-'))).toHaveLength(1);
 });

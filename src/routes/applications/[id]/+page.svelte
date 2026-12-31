@@ -48,6 +48,7 @@
 
   let { data } = $props();
   let activeTab = $state('containers');
+  let visibility = $state<DocumentVisibilityState>();
   let deploying = $state(false);
   type Operation = ReturnType<typeof operationView>;
   let trackedOperation = $state<{ appId: string; value: Operation | null } | null>(null);
@@ -63,6 +64,8 @@
 
   $effect(() => {
     const appId = data.application.id;
+    // Keep tracking an active deployment to completion even in the background.
+    if (!operationRunning && visibility !== 'visible') return;
     const endpoint = `/api/applications/${appId}/operations`;
     const interval = operationRunning ? 1500 : 8000;
     const controller = new AbortController();
@@ -1356,7 +1359,7 @@
   }
 
   $effect(() => {
-    if (activeTab !== 'metrics') return;
+    if (activeTab !== 'metrics' || visibility !== 'visible') return;
     const ids = data.containers.map((container) => container.id);
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
@@ -1403,6 +1406,8 @@
   }
 
 </script>
+
+<svelte:document bind:visibilityState={visibility} />
 
 {#if detail}
   <!-- svelte-ignore a11y_click_events_have_key_events -->

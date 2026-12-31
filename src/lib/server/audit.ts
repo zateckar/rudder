@@ -74,7 +74,6 @@ const OPERATION_BY_SEGMENT: Record<string, string | null> = {
   adopt: 'ADOPT',
   collect: 'COLLECT',
   reconnect: 'RECONNECT',
-  'routing-mode': 'SET_ROUTING_MODE',
   syslog: 'CONFIGURE_SYSLOG',
   oidc: 'CONFIGURE_OIDC',
   apply: 'APPLY',

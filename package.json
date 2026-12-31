@@ -24,25 +24,25 @@
 		"esbuild": "0.28.2"
 	},
 	"devDependencies": {
+		"@monaco-editor/loader": "^1.7.0",
 		"@sveltejs/adapter-node": "^6.0.8",
 		"@sveltejs/kit": "^3.7.0",
 		"@sveltejs/vite-plugin-svelte": "^7.4.0",
 		"@types/bun": "^1.5.0",
+		"@types/ws": "^8.18.2",
+		"@xterm/addon-fit": "^0.11.0",
+		"@xterm/xterm": "^6.0.0",
 		"drizzle-kit": "^0.31.11",
+		"monaco-editor": "^0.58.0",
 		"svelte": "^5.63.1",
 		"svelte-check": "^4.8.2",
 		"typescript": "^6.0.3",
 		"vite": "^8.4.6"
 	},
 	"dependencies": {
-		"@monaco-editor/loader": "^1.7.0",
-		"@types/ws": "^8.18.2",
-		"@xterm/addon-fit": "^0.11.0",
-		"@xterm/xterm": "^6.0.0",
 		"country-region-data": "4.2.0",
 		"drizzle-orm": "^0.45.4",
 		"maxmind": "^5.1.1",
-		"monaco-editor": "^0.58.0",
 		"ws": "^8.23.4",
 		"zod": "^4.6.7"
 	}

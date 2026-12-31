@@ -11,7 +11,6 @@ export const GET: RequestHandler = async ({ params, request, setHeaders }) => {
   setHeaders({ 'Cache-Control': 'no-store' });
   const worker = await authenticateWorker(params.id, request);
   if (!worker) return json({ error: 'Unauthorized' }, { status: 401 });
-  if (worker.routingMode !== 'http') return json({ error: 'Worker is in labels routing mode.' }, { status: 409 });
   try {
     const { body, hash } = await routingSnapshot(worker.id);
     db.update(workers).set({ configFetchedAt: new Date(), lastSeenAt: new Date() })
@@ -30,7 +29,6 @@ export const POST: RequestHandler = async ({ params, request, setHeaders }) => {
   setHeaders({ 'Cache-Control': 'no-store' });
   const worker = await authenticateWorker(params.id, request);
   if (!worker) return json({ error: 'Unauthorized' }, { status: 401 });
-  if (worker.routingMode !== 'http') return json({ error: 'Worker is in labels routing mode.' }, { status: 409 });
   let hash: unknown;
   try { hash = (await request.json()).hash; } catch { return json({ error: 'Invalid acknowledgement' }, { status: 400 }); }
   if (typeof hash !== 'string' || !/^[0-9a-f]{64}$/.test(hash)) return json({ error: 'Invalid content hash' }, { status: 400 });

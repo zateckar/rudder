@@ -41,16 +41,20 @@ export interface WorkerSelectionResult {
 /**
  * Get the latest worker metrics for each worker from the last 30 minutes.
  */
-async function getLatestMetrics(): Promise<Map<string, typeof workerMetrics.$inferSelect>> {
+async function getLatestMetrics() {
   const since = new Date(Date.now() - METRICS_WINDOW_MS);
   const recentMetrics = await db
-    .select()
+    .select({
+      workerId: workerMetrics.workerId, cpuPercent: workerMetrics.cpuPercent,
+      memPercent: workerMetrics.memPercent, diskPercent: workerMetrics.diskPercent,
+      diskUsageBytes: workerMetrics.diskUsageBytes, containersRunning: workerMetrics.containersRunning,
+    })
     .from(workerMetrics)
     .where(gte(workerMetrics.collectedAt, since))
     .orderBy(desc(workerMetrics.collectedAt))
     .all();
 
-  const latest = new Map<string, typeof workerMetrics.$inferSelect>();
+  const latest = new Map<string, (typeof recentMetrics)[number]>();
   for (const m of recentMetrics) {
     if (!latest.has(m.workerId)) {
       latest.set(m.workerId, m);
@@ -64,7 +68,7 @@ async function getLatestMetrics(): Promise<Map<string, typeof workerMetrics.$inf
  * Higher score = more resources available.
  * Returns 0 if any resource is over the threshold.
  */
-function scoreWorker(metrics: typeof workerMetrics.$inferSelect | undefined): number {
+function scoreWorker(metrics: Pick<typeof workerMetrics.$inferSelect, 'cpuPercent' | 'memPercent' | 'diskPercent'> | undefined): number {
   if (!metrics) return 50; // No metrics yet — assume moderate availability so newly provisioned workers are eligible
 
   const cpuAvail = metrics.cpuPercent != null ? 100 - metrics.cpuPercent : 50;
@@ -84,31 +88,9 @@ function scoreWorker(metrics: typeof workerMetrics.$inferSelect | undefined): nu
  * Returns null if no workers have sufficient resources.
  */
 export async function selectWorker(): Promise<WorkerSelectionResult | null> {
-  const allWorkers = await db
-    .select()
-    .from(workers)
-    .all();
-
-  const eligibleWorkers = allWorkers.filter(w => w.baseDomain);
-  if (eligibleWorkers.length === 0) return null;
-
-  const latestMetrics = await getLatestMetrics();
-
-  // Ping writers persist the latest status. Older successes must not override a later outage.
-  const resources: WorkerResourceInfo[] = eligibleWorkers
-    .filter(w => w.status === 'online')
-    .map(w => {
-      const m = latestMetrics.get(w.id);
-      return {
-        worker: toSafeWorker(w),
-        cpuPercent: m?.cpuPercent ?? null,
-        memPercent: m?.memPercent ?? null,
-        diskUsageBytes: m?.diskUsageBytes ?? null,
-        containersRunning: m?.containersRunning ?? null,
-        score: scoreWorker(m),
-      };
-    })
-    .sort((a, b) => b.score - a.score);
+  const eligibleWorkers = (await db.select().from(workers).all()).filter(w => w.baseDomain && w.status === 'online');
+  if (!eligibleWorkers.length) return null;
+  const resources = await ranked(eligibleWorkers.map(toSafeWorker));
 
   const best = resources[0];
   if (!best || best.score <= 0) return null;
@@ -116,10 +98,8 @@ export async function selectWorker(): Promise<WorkerSelectionResult | null> {
   // The winner is returned in full: this names a deploy target, and reaching it
   // needs the Podman credentials the resource lists deliberately drop. Callers
   // that hand it to a page are responsible for stripping it again.
-  const fullRows = new Map(eligibleWorkers.map((w) => [w.id, w]));
-
   return {
-    worker: fullRows.get(best.worker.id)!,
+    worker: eligibleWorkers.find(w => w.id === best.worker.id)!,
     resources: best,
     allWorkerResources: resources,
   };
@@ -132,8 +112,11 @@ export async function getAllWorkerResources(): Promise<WorkerResourceInfo[]> {
   // Only the safe columns are needed here — nothing on this path reaches a
   // worker, it only describes one — so they are the only ones selected.
   const allWorkers = await db.select(safeWorkerColumns).from(workers).all();
-  const latestMetrics = await getLatestMetrics();
+  return resourcesFor(allWorkers);
+}
 
+async function resourcesFor(allWorkers: SafeWorker[]): Promise<WorkerResourceInfo[]> {
+  const latestMetrics = await getLatestMetrics();
   return allWorkers.map(w => {
     const m = latestMetrics.get(w.id);
     return {
@@ -151,22 +134,10 @@ export async function getAllWorkerResources(): Promise<WorkerResourceInfo[]> {
  * Get all eligible workers (online with baseDomain) for the worker selector dropdown.
  */
 export async function getAllEligibleWorkers(): Promise<WorkerResourceInfo[]> {
-  const allWorkers = await db.select().from(workers).all();
-  const eligibleWorkers = allWorkers.filter(w => w.baseDomain);
-  const latestMetrics = await getLatestMetrics();
+  const rows = await db.select(safeWorkerColumns).from(workers).all();
+  return ranked(rows.filter(w => w.baseDomain && w.status === 'online'));
+}
 
-  return eligibleWorkers
-    .filter(w => w.status === 'online')
-    .map(w => {
-      const m = latestMetrics.get(w.id);
-      return {
-        worker: toSafeWorker(w),
-        cpuPercent: m?.cpuPercent ?? null,
-        memPercent: m?.memPercent ?? null,
-        diskUsageBytes: m?.diskUsageBytes ?? null,
-        containersRunning: m?.containersRunning ?? null,
-        score: scoreWorker(m),
-      };
-    })
-    .sort((a, b) => b.score - a.score);
+async function ranked(rows: SafeWorker[]) {
+  return (await resourcesFor(rows)).sort((a, b) => b.score - a.score);
 }

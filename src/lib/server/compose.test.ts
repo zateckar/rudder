@@ -564,7 +564,6 @@ services:
     expect(containers[0].routes[0]).toMatchObject({
       domain: 'shop.apps.example.com',
       routerName: 'shop-abcdef12',
-      definesRouter: true,
     });
     expect(containers[1].routes[0]).toMatchObject({
       domain: 'shop-api.apps.example.com',

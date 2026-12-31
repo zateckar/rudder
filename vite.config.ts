@@ -75,6 +75,9 @@ const devOrigins = [
 const isProduction = process.env.NODE_ENV === 'production';
 
 export default defineConfig({
+	define: {
+		'import.meta.env.MONACO_VERSION': JSON.stringify(JSON.parse(readFileSync('node_modules/monaco-editor/package.json', 'utf8')).version),
+	},
 	plugins: [sveltekit({
 			adapter: adapter(),
 			csrf: {

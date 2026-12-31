@@ -92,7 +92,6 @@ function workerRow(over: Partial<typeof workers.$inferSelect> = {}): typeof work
     hostname: 'alpha.example.com',
     baseDomain: 'alpha.apps.example.com',
     status: 'online',
-    routingMode: 'http',
     ...over,
   } as typeof workers.$inferSelect;
 }
@@ -259,7 +258,7 @@ describe('specHash', () => {
 
   test('does not change when a rate limit changes', () => {
     // The whole reason the hash exists. Rate limits, auth mode and middleware
-    // are served live to the worker in http routing mode, so an edit must not
+    // are served live to the worker, so an edit must not
     // make the reconciler want to rebuild a container that is running the right
     // bytes with the right environment.
     //
@@ -276,7 +275,7 @@ describe('specHash', () => {
             hostPort: 31204,
             containerPort: 80,
             entryPoint: 'websecure',
-            definesRouter: true,
+
           },
         ],
       }),
@@ -394,8 +393,8 @@ describe('desiredState', () => {
   });
 
   test('changing a rate limit does not change any specHash', () => {
-    // The requirement this whole column exists for. An http-mode worker fetches
-    // rate limits on a five-second poll, so editing one must not make the
+    // The requirement this whole column exists for. A worker fetches
+    // rate limits on a ten-second poll, so editing one must not make the
     // reconciler want to rebuild a container that is running the right bytes.
     const before = desiredState({ app: appRow(), worker: workerRow() });
     const after = desiredState({

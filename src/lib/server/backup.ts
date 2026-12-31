@@ -6,7 +6,7 @@ import { unlinkSync, existsSync, mkdirSync, chmodSync, statSync } from 'fs';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
 import { resolveDbPath } from './paths';
-import { hasPendingDatabaseRestore, stageDatabaseRestore } from './database-restore';
+import { hasPendingDatabaseRestore, stageDatabaseRestoreStream } from './database-restore';
 
 /**
  * The database this backs up, and the scratch directory it stages through.
@@ -369,9 +369,9 @@ export async function restoreBackup(blobName: string): Promise<{ success: boolea
       return { success: false, message: `Download failed (${response.status}): ${text.substring(0, 200)}` };
     }
 
-    const buffer = Buffer.from(await response.arrayBuffer());
-
-    stageDatabaseRestore(DB_PATH, buffer);
+    if (!response.body) throw new Error('Backup download has no body');
+    const length = response.headers.get('content-length');
+    await stageDatabaseRestoreStream(DB_PATH, response.body, length === null ? undefined : Number(length));
 
     return {
       success: true,

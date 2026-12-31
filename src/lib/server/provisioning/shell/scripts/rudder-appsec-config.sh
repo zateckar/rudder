@@ -2,14 +2,7 @@
 # Fetch this worker's CrowdSec AppSec rule exclusions from the Rudder control
 # plane and install them where CrowdSec loads AppSec configurations.
 #
-# Separate from rudder-traefik-config.sh, and deliberately so:
-#
-#   * it runs in both routing modes. Which CRS rules an application is exempt
-#     from has nothing to do with whether Traefik learns its routes from labels
-#     or from a file.
-#   * applying it restarts CrowdSec, because AppSec configuration is read at
-#     startup. Coupling that to the routing fetch would restart the WAF every
-#     time a route changed.
+# Applying exclusions restarts CrowdSec, so keep this separate from route changes.
 #
 # Failure is always "keep what we have": a fetch that fails, times out or
 # returns something that is not an AppSec configuration leaves the installed
@@ -29,7 +22,11 @@ STAGE=/etc/rudder/appsec/.rudder-exclusions.next
 [ -n "${APPSEC_ENDPOINT:-}" ] || exit 0
 [ -n "${APPSEC_TOKEN:-}" ] || { echo "no config token; not fetching"; exit 1; }
 
-mkdir -p /etc/rudder/appsec 2>/dev/null
+mkdir -p /etc/rudder/appsec || exit 1
+# Provisioning and the timer can run together. Serialize the in-place write.
+exec 9>/etc/rudder/appsec-fetch.lock || exit 1
+flock -w 20 9 || exit 1
+PENDING=/etc/rudder/appsec-restart.pending
 
 CURLRC=""
 cleanup() { rm -f "$STAGE" ${CURLRC:+"$CURLRC"}; }
@@ -54,10 +51,20 @@ else
   AUTH_ARGS=(-H "Authorization: Bearer ${APPSEC_TOKEN}")
 fi
 
-if ! curl -fsS --max-time 15 "${AUTH_ARGS[@]}" -o "$STAGE" "$APPSEC_ENDPOINT"; then
+CONDITIONAL=()
+if [ ! -f "$PENDING" ] && [ -f "$TARGET" ] && digest=$(sha256sum < "$TARGET"); then
+  CONDITIONAL=(-H "If-None-Match: \"${digest%% *}\"")
+fi
+if ! code=$(curl -fsS --max-time 15 "${AUTH_ARGS[@]}" "${CONDITIONAL[@]}" \
+    -o "$STAGE" -w '%{http_code}' "$APPSEC_ENDPOINT"); then
   echo "fetch failed — keeping the existing ${TARGET}"
   exit 1
 fi
+if [ "$code" = 304 ]; then
+  [ -n "${digest:-}" ] && [ "$(sha256sum < "$TARGET")" = "$digest" ] || exit 1
+  exit 0
+fi
+[ "$code" = 200 ] || exit 1
 
 # Reject anything that is not an AppSec configuration before it can replace a
 # working one. The name line is Rudder's own and is present in every generated
@@ -68,9 +75,12 @@ if ! grep -q '^name: rudder/exclusions$' "$STAGE"; then
   exit 1
 fi
 
-if [ -f "$TARGET" ] && cmp -s "$STAGE" "$TARGET"; then
+if [ ! -f "$PENDING" ] && [ -f "$TARGET" ] && cmp -s "$STAGE" "$TARGET"; then
   exit 0
 fi
+
+# If restart fails, retry even if the bytes already match on the next poll.
+touch "$PENDING" || exit 1
 
 # Written in place rather than renamed. The file is bind-mounted into the
 # CrowdSec container, and a bind mount follows the inode, not the path — a
@@ -78,11 +88,11 @@ fi
 # through the existing inode keeps the two in agreement even if the restart
 # below fails.
 if [ -f "$TARGET" ]; then
-  cat "$STAGE" > "$TARGET"
+  cat "$STAGE" > "$TARGET" || exit 1
 else
-  cp "$STAGE" "$TARGET"
+  cp "$STAGE" "$TARGET" || exit 1
 fi
-chmod 644 "$TARGET"
+chmod 644 "$TARGET" || exit 1
 
 echo "AppSec exclusions updated"
 
@@ -110,3 +120,4 @@ if systemctl is-active --quiet crowdsec-container.service; then
     exit 1
   fi
 fi
+rm -f "$PENDING"

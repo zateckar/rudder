@@ -52,15 +52,17 @@ export function presentedToken(request: Request): string {
 export async function authenticateWorker(
   workerId: string,
   request: Request,
-): Promise<typeof workers.$inferSelect | null> {
+): Promise<Pick<typeof workers.$inferSelect, 'id'> | null> {
   const presented = presentedToken(request);
   if (!presented) return null;
 
-  const worker = await db.select().from(workers).where(eq(workers.id, workerId)).get();
+  const worker = await db.select({
+    id: workers.id, configToken: workers.configToken,
+  }).from(workers).where(eq(workers.id, workerId)).get();
   if (!worker?.configToken) return null;
 
   const expected = decryptField(worker.configToken);
   if (!expected || !tokensMatch(presented, expected)) return null;
 
-  return worker;
+  return { id: worker.id };
 }

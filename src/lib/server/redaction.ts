@@ -5,24 +5,8 @@
  * Both are pure string transforms with no dependencies, so the patterns are
  * tested directly rather than by deploying something and grepping a log.
  *
- * ── Container labels ───────────────────────────────────────────────────────
- *
- * In `labels` routing mode, per-application OIDC settings are stamped into
- * container labels for Traefik's docker provider — including the plugin's
- * session `Secret` and the IdP `ClientSecret`. Those labels were then stored
- * verbatim in `containers.labels`, putting two credentials in plaintext in
- * Rudder's own database next to their encrypted originals in `applications`.
- *
- * The labels sent to Podman are unchanged: Traefik has to read them for
- * authentication to work at all. What changes is what Rudder keeps. The stored
- * copy exists for display and for the discovery/reconcile paths, none of which
- * need the value — and a redacted marker is more useful there than the secret,
- * because it shows the label exists without publishing it.
- *
- * Worth noting: in `http` routing mode these labels are never created, so the
- * secret is not on the worker's containers either. That is one more reason the
- * routing-mode migration is a security improvement and not only a
- * deploy-ergonomics one.
+ * Older or discovered containers can carry OIDC credentials in labels.
+ * Redact those values before storing or displaying container metadata.
  */
 
 export const REDACTED = '__redacted__';

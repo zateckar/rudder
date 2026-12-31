@@ -12,11 +12,6 @@ import { createHash } from 'crypto';
  * when it changed. Credential is the per-worker token, as for the routing
  * endpoint.
  *
- * Served in **both** routing modes, unlike routing configuration. Which rules an
- * application is exempt from has nothing to do with whether Traefik learns its
- * routes from labels or from a file, and a labels-mode worker whose users are
- * being banned by a false positive needs this exactly as much.
- *
  * Excluded from the audit log along with the other polled endpoints: it is
  * fetched on a timer and would drown the trail.
  */
@@ -42,9 +37,8 @@ export const GET: RequestHandler = async ({ params, request, setHeaders }) => {
   // The worker restarts CrowdSec whenever this document differs from the
   // installed one, so a body that varied between identical states would restart
   // the WAF on every poll. `appsecExclusionsForWorker` sorts for that reason;
-  // the ETag is the second line of defence and lets an unchanged poll cost
-  // nothing.
-  const etag = `"${createHash('sha256').update(body).digest('base64url').slice(0, 27)}"`;
+  // the worker can derive this validator directly from its installed file.
+  const etag = `"${createHash('sha256').update(body).digest('hex')}"`;
 
   if (request.headers.get('if-none-match') === etag) {
     return new Response(null, {

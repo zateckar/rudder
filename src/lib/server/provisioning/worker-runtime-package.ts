@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { readFile, stat } from 'node:fs/promises';
 import { resolve } from 'node:path';
 
 export type RuntimeArchitecture = 'amd64' | 'arm64';
@@ -20,21 +20,41 @@ export function runtimeArchitecture(machine: string): RuntimeArchitecture | unde
   }
 }
 
-async function readArchive(directory: string, architecture: RuntimeArchitecture): Promise<Buffer | undefined> {
-  try {
-    return await readFile(resolve(directory, `${architecture}.tar.gz`));
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
-    throw error;
+// Send the architecture even on an older worker without a release. The
+// checksums are meaningful only when both active executables are present.
+export const runtimeInventoryCommand = `uname -m
+if cd /usr/local/lib/rudder/app-runtime/current 2>/dev/null &&
+   test -x rudder-app-proxy && test -x rudder-app-runtime; then
+  sha256sum rudder-app-proxy rudder-app-runtime || true
+fi`;
+
+export async function packageForInventory(output: string, directory = resolve('worker-assets')) {
+  const [machine, ...checksums] = output.trim().split(/\r?\n/);
+  const architecture = runtimeArchitecture(machine);
+  if (!architecture) return undefined;
+  if (checksums.length === 2) {
+    try {
+      const expected = await readFile(resolve(directory, `${architecture}.checksums`), 'utf8');
+      if (expected.trim() === checksums.join('\n')) return undefined;
+    } catch (error) {
+      // Older packages have no manifest. Transfer and verify as before.
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
   }
+  return readRuntimePackage(architecture, directory);
 }
 
 async function loadRuntimePackage(directory: string, architecture: RuntimeArchitecture): Promise<RuntimePackage | undefined> {
-  const archives = await Promise.all(RUNTIME_ARCHITECTURES.map((arch) => readArchive(directory, arch)));
-  if (archives.every((archive) => !archive)) return undefined;
-  // The image build always produces both, so one missing means a broken build.
-  if (archives.some((archive) => !archive?.length)) throw new Error('Incomplete Rudder worker runtime packages');
-  const archive = archives[RUNTIME_ARCHITECTURES.indexOf(architecture)]!;
+  const files = RUNTIME_ARCHITECTURES.map(arch => resolve(directory, `${arch}.tar.gz`));
+  const sizes = await Promise.all(files.map(async file => {
+    try { return (await stat(file)).size; }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+  }));
+  if (sizes.every(size => size === undefined)) return undefined;
+  if (sizes.some(size => !size)) throw new Error('Incomplete Rudder worker runtime packages');
+  const archive = await readFile(files[RUNTIME_ARCHITECTURES.indexOf(architecture)]);
   return {
     architecture,
     sha256: createHash('sha256').update(archive).digest('hex'),

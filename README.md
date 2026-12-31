@@ -16,7 +16,7 @@ Container orchestration platform built with SvelteKit, Drizzle ORM, and SQLite. 
 - **Volume management** -- every application has a Storage tab listing the volumes it actually uses, whatever it was deployed from, with real sizes and controls to back up, restore, copy and delete them (see [Storage](#storage))
 
 ### Deployment & CI/CD
-- **Blue/green deploys** -- on workers using control-plane routing, the new containers are created and verified alongside the running ones and traffic only moves once they are up; a failed deploy leaves the previous version serving (see [Zero-downtime deploys](#zero-downtime-deploys))
+- **Blue/green deploys** -- the new containers are created and verified alongside the running ones and traffic only moves once they are up; a failed deploy leaves the previous version serving (see [Zero-downtime deploys](#zero-downtime-deploys))
 - **Instant rollback** -- optionally keep the superseded generation stopped-but-present, so rolling back to it restarts containers instead of pulling and recreating
 - **Deployment history** -- versioned deployment records with full rollback support
 - **Digest-pinned rollback** -- each deployment records the image digest it actually ran, and rollback recreates containers from that digest rather than re-resolving the tag
@@ -195,9 +195,11 @@ The app initialises itself on first boot — no init jobs or manual steps requir
 
 ### CI/CD
 
-The GitHub Actions workflow (`.github/workflows/docker-publish.yml`) automatically:
-- Runs type checks on PRs
-- Builds and pushes Docker images to GHCR on merge to `main` or version tags
+The [release workflow](.github/workflows/docker-publish.yml) checks types, tests and a
+production build. It starts the image and fetches the health and login endpoints,
+the browser entry scripts, a stylesheet and Monaco assets before publication.
+Pushes to `master` and version tags trigger publication to GHCR. A separate
+experimental Bun AOT check can fail without blocking the standard Bun image.
 
 ---
 
@@ -206,7 +208,7 @@ The GitHub Actions workflow (`.github/workflows/docker-publish.yml`) automatical
 | Variable | Required | Default | Description |
 |----------|----------|---------|-------------|
 | `ADMIN_PASSWORD` | **Yes** (production) | `admin` (dev only) | Password for the auto-created `admin` account. Set before first boot; ignored once the user exists. |
-| `PUBLIC_URL` | **Yes** | `http://localhost:7244` | External URL of the app — used in OIDC redirects and links. |
+| `PUBLIC_URL` | **Yes** | `http://localhost:7244` | Public HTTPS address reachable by workers for routing and AppSec fetches, OIDC redirects and links. |
 | `ORIGIN` | **Yes** (behind a proxy) | — | Browser-facing URL, used for CSRF origin checks. |
 | `ADDRESS_HEADER` | Recommended (behind a proxy) | — | Header carrying the real client IP, e.g. `X-Forwarded-For`. Without it, a deployment that declares itself proxied (`PROTOCOL_HEADER` or `HOST_HEADER` set) sees every request as coming from the proxy, so the per-address login limit cannot distinguish callers and is skipped (a warning is logged once); the per-username limit still applies. Only set this if the proxy **overwrites** the header — otherwise a client picks its own rate-limit bucket. |
 | `ENCRYPTION_KEY` | No | auto-generated | Min 32-char string for secret encryption (AES-256-GCM). Auto-generated and persisted on first boot. A shorter value is rejected at startup. |
@@ -254,6 +256,33 @@ SvelteKit Server (Bun runtime with Node adapter)
         |-- Podman containers (user applications)
 ```
 
+### Control-plane routing
+
+Rudder generates routes, rate limits, network policies and OIDC middleware together.
+Each worker polls Rudder every ten seconds and persists the configuration in
+`/etc/traefik/dynamic/routes.yml`. Traefik uses its file provider exclusively.
+The worker checks the loaded routes before acknowledging the snapshot, including
+after an HTTP 304. Application ports stay on loopback behind TLS and CrowdSec.
+Rudder manages Podman over mTLS.
+
+**Upgrading existing workers**
+
+1. Before upgrading, verify every worker already fetches and acknowledges
+   control-plane routes. Check for unmanaged routes that still depend on Docker
+   discovery. Migrate those routes first. Back up the database.
+2. The database migration removes the routing selector and the old OIDC push
+   timestamp. Existing control-plane workers keep their tokens and acknowledgements.
+3. Reprovision workers one at a time to remove Traefik's Podman socket mount,
+   Docker discovery and the redundant standalone OIDC file. This can interrupt
+   traffic. A control-plane upgrade alone does not rewrite worker hosts.
+4. Verify the routing acknowledgement, HTTPS, WAF, login, WebSockets and management
+   endpoints before proceeding to the next worker. To roll back the schema change,
+   restore the matching pre-upgrade database and release together.
+
+Provisioning pins the OIDC plugin to `v0.25.1` and keeps newer installed stable
+versions. It skips shipping the Go runtime archive when both installed binaries
+match the release checksums.
+
 ---
 
 ## Security
@@ -297,9 +326,8 @@ SvelteKit Server (Bun runtime with Node adapter)
   out of the environment of every process in the container. Set per secret;
   `env` remains the default because changing delivery under a running
   application breaks it
-- Credentials are redacted from what Rudder stores and logs: an application's
-  OIDC client secret is stamped into container labels for Traefik but kept out
-  of `containers.labels` in the database, and the provisioning transcript is
+- OIDC credentials travel in the protected routing snapshot. Rudder never adds
+  them to application container labels. The provisioning transcript is
   masked before logging (it echoes the worker's mTLS client key and CrowdSec
   bouncer key on stdout, which is how they reach the database)
 - Re-provisioning a worker installs pending security updates and writes
@@ -429,10 +457,8 @@ check. It uses Podman by default and accepts `CONTAINER_RUNTIME=docker`.
 
 ## Zero-downtime deploys
 
-A deploy used to remove the running containers before creating the new ones, so
-every deploy was a short outage and a deploy that failed halfway left nothing
-running at all. On a worker set to **control-plane routing** (`http` routing
-mode) deploys are additive instead:
+Rudder uses blue/green deployments for applications with dynamically allocated
+host ports. The running generation stays available during the following steps.
 
 1. **Create** — generation N+1 is created and started alongside generation N,
    which is still serving. New containers are named `<app>-<id8>-gN` and are
@@ -467,13 +493,8 @@ Outside the window rollback still works, as a full redeploy from the manifest.
 The application page distinguishes the two before you commit, because the
 difference is minutes and you find out during an incident.
 
-**When it does not apply.** These keep the previous destroy-then-create
-behaviour, and say so rather than pretending otherwise:
-
-| Case | Why |
-| --- | --- |
-| Worker in `labels` routing mode | Routing lives in container labels, so two generations would define the same Traefik router and service with different backends |
-| A single-container app with an explicit host port | Two generations cannot both bind one host port, and the port was asked for deliberately, so it is honoured rather than reallocated |
+A single-container application with an explicit host port uses destroy-then-create
+because two generations cannot bind the same port.
 
 Compose and Kubernetes manifests are not affected: Rudder allocates their host
 ports regardless of what the file says, because Traefik does the routing and the
@@ -505,8 +526,7 @@ deploy them manually before automatic checks can resume.
 
 Applications stopped manually stay stopped. Offline workers and busy deployment
 locks defer checks, and failed pulls or unresolved digests do not trigger a
-deployment. Automatic deployments use the normal deployment verification for
-the worker's routing mode, including health verification and keeping the previous
+deployment. Automatic deployments include health verification and keep the previous
 version serving where blue/green deployment applies (see
 [Zero-downtime deploys](#zero-downtime-deploys)). Last-check timestamps are saved
 in the database, so the schedule survives Rudder restarts; checks are dispatched
@@ -516,6 +536,13 @@ and the audit log.
 ---
 
 ## Reconciliation
+
+For two or more tracked running containers, the collector first requests one
+Libpod stats report. It matches full IDs and retries missing or invalid samples
+individually. Unsupported endpoints fall back to individual calls. Batch CPU
+uses Podman's initial value, then CPU time divided by elapsed time between
+samples, with 100% representing one busy core. Expect differences from the
+older one-shot readings when comparing alerts across an upgrade.
 
 Every collection cycle, Rudder computes what each application's containers
 *should* be from the database, reads what is actually running from each worker's
@@ -565,11 +592,8 @@ Two limits are worth knowing before you rely on it:
   container is created and offers no way to add one afterwards, so an adopted
   container is not `rudder.managed` and the reconciler will never remove it. It
   picks the label up on its first deploy.
-- **Authentication settings do not survive.** An OIDC client secret and session
-  key only ever existed inside the container's Traefik labels, and cannot be
-  recovered from them. Adopted applications start with authentication off, and you
-  set it. Rudder used to write `authType: oidc` with an empty configuration here,
-  which looked configured and was not.
+- **Authentication settings do not survive.** Adoption cannot reconstruct OIDC
+  settings from a container. Configure authentication before publishing the app.
 
 The image, environment, mounts, restart policy, and the hostname the container's
 own Traefik router serves are all read off the container and carried over.

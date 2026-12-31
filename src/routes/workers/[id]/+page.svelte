@@ -103,7 +103,6 @@
   let oidcClientSecret = $state('');
   let oidcClientSecretSet = $state(false);
   let oidcEncryptionKeySet = $state(false);
-  let oidcAppliedAt = $state<string | null>(null);
   // Path of the shared callback. Providers compare redirect URIs by exact
   // string, so a client registered as /oauth2/callback needs that path here.
   let oidcCallbackPath = $state('/oidc/callback');
@@ -114,27 +113,10 @@
   let oidcSaving = $state(false);
   let oidcSaveMsg = $state('');
   let oidcLoaded = $state(false);
-  let showOidcApplyPrompt = $state(false);
-  let oidcApplying = $state(false);
-  let oidcApplyMsg = $state('');
-
-  // ── Routing mode ─────────────────────────────────────────────────
-  // The server value is the source of truth; the override holds the answer
-  // from the switch endpoint until the page is reloaded.
-  let routingOverride = $state<'labels' | 'http' | null>(null);
-  let routingFetchCleared = $state(false);
-  const routingMode = $derived(routingOverride ?? data.worker.routingMode ?? 'labels');
-  const configFetchedAt = $derived(
-    routingFetchCleared ? null : (data.worker.configFetchedAt ?? null),
-  );
-  // The worker's last fetch *attempt*, reported over the metrics endpoint.
-  // Without it a failing worker and a never-provisioned one look the same, and
-  // the remedy for each is the opposite of the other's.
-  const fetchStatus = $derived(routingFetchCleared ? null : (data.worker.configFetchStatus ?? null));
-  const fetchDetail = $derived(routingFetchCleared ? null : (data.worker.configFetchDetail ?? null));
-  const fetchAttemptAt = $derived(
-    routingFetchCleared ? null : (data.worker.configFetchAttemptAt ?? null),
-  );
+  const configFetchedAt = $derived(data.worker.configFetchedAt);
+  const fetchStatus = $derived(data.worker.configFetchStatus);
+  const fetchDetail = $derived(data.worker.configFetchDetail);
+  const fetchAttemptAt = $derived(data.worker.configFetchAttemptAt);
   const fetchFailing = $derived(fetchStatus != null && fetchDetail !== 'ok' && fetchDetail !== 'no-routes');
 
   /** What a failed fetch means, in the terms the operator has to act on. */
@@ -150,10 +132,7 @@
         : 'Something in front of the control plane is demanding its own credentials, so the request never reaches Rudder. Either exempt this endpoint at that proxy, or set its Basic credentials below and re-provision.';
     }
     if (fetchStatus === 401) {
-      return 'The worker’s token does not match the stored one. Re-provision to reissue it, and do not switch routing mode afterwards.';
-    }
-    if (fetchStatus === 409) {
-      return 'The control plane has this worker in labels mode. Switch it to control-plane routing, then provision.';
+      return 'The worker’s token does not match the stored one. Re-provision to reissue it.';
     }
     if (fetchStatus === 503) {
       return 'The control plane could not build this worker’s configuration. Check its logs for a generation failure.';
@@ -166,8 +145,6 @@
     }
     return 'Applications stay on their existing routes until the fetch succeeds.';
   });
-  let routingSaving = $state(false);
-  let routingMsg = $state('');
 
   // ── Control-plane Basic auth ──────────────────────────────────────
   // For deployments that publish Rudder behind a proxy of their own. Loaded
@@ -817,8 +794,6 @@
       const body = await res.json();
       if (body.success) {
         // Provisioning can succeed while the worker still cannot fetch a single
-        // route. Saying only "Provisioned!" invites the next step — redeploying
-        // the applications — which drops the labels that are still routing them.
         if (body.routingFetchFailed) {
           provisionMsg = 'Provisioned ⚠';
           provisionWarning = body.message;
@@ -870,7 +845,6 @@
       oidcClientId = body.oidcClientId ?? '';
       oidcClientSecretSet = body.oidcClientSecretSet ?? false;
       oidcEncryptionKeySet = body.oidcEncryptionKeySet ?? false;
-      oidcAppliedAt = body.oidcAppliedAt ?? null;
       oidcCallbackPath = body.oidcCallbackPath ?? '/oidc/callback';
       oidcCallbackHost = body.callbackHost ?? '';
       oidcCallbackUrl = body.callbackUrl ?? '';
@@ -898,7 +872,6 @@
       if (!res.ok) throw new Error(data.error || 'Save failed');
       oidcClientSecretSet = data.oidcClientSecretSet;
       oidcEncryptionKeySet = data.oidcEncryptionKeySet;
-      oidcAppliedAt = data.oidcAppliedAt ?? null;
       // The server stores the issuer, so a pasted discovery URL comes back
       // shortened. Show what was saved rather than what was typed.
       const providerUrlBefore = oidcProviderUrl;
@@ -911,55 +884,11 @@
       const trimmedNote = providerUrlTrimmed
         ? 'Provider URL shortened to the issuer — the plugin appends the discovery path itself. '
         : '';
-      oidcSaveMsg = trimmedNote + (routingMode === 'http'
-        ? 'Saved. The worker picks this up on its next fetch — within about ten seconds.'
-        : 'Saved. Now click “Apply to Traefik” — deployments stay blocked until the config reaches the worker.');
+      oidcSaveMsg = trimmedNote + 'Saved. The worker picks this up on its next successful fetch.';
     } catch (e: any) {
       oidcSaveMsg = 'Error: ' + e.message;
     } finally {
       oidcSaving = false;
-    }
-  }
-
-  async function applyOidcToTraefik(sshKey: string) {
-    showOidcApplyPrompt = false;
-    oidcApplying = true;
-    oidcApplyMsg = '';
-    try {
-      const res = await fetch(`/api/workers/${workerId}/oidc/apply`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ sshPrivateKey: sshKey }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Apply failed');
-      oidcApplyMsg = data.message || 'Applied successfully.';
-      oidcAppliedAt = new Date().toISOString();
-    } catch (e: any) {
-      oidcApplyMsg = 'Error: ' + e.message;
-    } finally {
-      oidcApplying = false;
-    }
-  }
-
-  async function setRoutingMode(mode: 'labels' | 'http') {
-    routingSaving = true;
-    routingMsg = '';
-    try {
-      const res = await fetch(`/api/workers/${workerId}/routing-mode`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ routingMode: mode }),
-      });
-      const body = await res.json();
-      if (!res.ok) throw new Error(body.error || 'Switch failed');
-      routingOverride = body.routingMode;
-      routingFetchCleared = true;
-      routingMsg = body.message;
-    } catch (e: any) {
-      routingMsg = 'Error: ' + e.message;
-    } finally {
-      routingSaving = false;
     }
   }
 
@@ -1037,7 +966,6 @@
       oidcClientSecret = '';
       oidcClientSecretSet = false;
       oidcEncryptionKeySet = false;
-      oidcAppliedAt = null;
       oidcSaveMsg = 'OIDC configuration cleared.';
     } catch (e: any) {
       oidcSaveMsg = 'Error: ' + e.message;
@@ -1838,8 +1766,8 @@
           Adopting a container records it as an application so it can be redeployed and
           reconciled. It cannot add Rudder's ownership label — Podman fixes labels when a
           container is created — so an adopted container is never removed by the reconciler
-          until its first deploy. Authentication and rate limits start empty; a secret that
-          only existed in the container's labels cannot be recovered.
+          until its first deploy. Configure authentication and rate limits before publishing
+          the adopted application.
         </p>
         <div class="adopt-list">
           {#each adoptable as c}
@@ -2096,13 +2024,13 @@
       <!-- Routing rules from our DB -->
       {#if traefik.routes && traefik.routes.length > 0}
         <div class="section">
-          <h3>Routing Rules</h3>
+          <h3>Control-plane Routing Rules</h3>
           <table class="mini-table">
-            <thead><tr><th>App</th><th>Rule</th><th>Entrypoint</th><th>Service</th></tr></thead>
+            <thead><tr><th>Router</th><th>Rule</th><th>Entrypoint</th><th>Service</th></tr></thead>
             <tbody>
               {#each traefik.routes as route}
                 <tr>
-                  <td>{route.app}</td>
+                  <td>{route.router}</td>
                   <td class="mono small">{route.rule}</td>
                   <td>{route.entrypoint}</td>
                   <td class="mono small">{route.service}</td>
@@ -2124,7 +2052,7 @@
       <!-- Dynamic configs -->
       {#if traefik.dynamicConfigs && Object.keys(traefik.dynamicConfigs).length > 0}
         <div class="section">
-          <h3>Dynamic Configuration</h3>
+          <h3>Management Routes</h3>
           {#each Object.entries(traefik.dynamicConfigs) as [filename, content]}
             <div class="dynamic-config">
               <span class="config-filename">{filename}</span>
@@ -2501,70 +2429,30 @@
         <span class="section-hint">Where this worker's Traefik gets its routes</span>
       </div>
 
-      <div class="routing-modes">
-        <div class={['routing-mode', { 'is-active': routingMode === 'labels' }]}>
-          <h4>Container labels {#if routingMode === 'labels'}<span class="routing-badge">current</span>{/if}</h4>
-          <p>
-            Routes are stamped into each container as <code class="mono-inline">traefik.*</code> labels when it is
-            created. Changing a rate limit, an auth mode or the worker's OIDC settings needs a redeploy, and worker
-            OIDC needs the manual <strong>Apply to Traefik</strong> push below.
-          </p>
-        </div>
-        <div class={['routing-mode', { 'is-active': routingMode === 'http' }]}>
-          <h4>Control plane {#if routingMode === 'http'}<span class="routing-badge">current</span>{/if}</h4>
-          <p>
-            The worker fetches its routes from Rudder every 10 seconds and writes them to
-            <code class="mono-inline">/etc/traefik/dynamic/routes.yml</code>. Rate limits, auth mode and worker OIDC
-            take effect without touching a running container. The file on disk means a reboot during a Rudder
-            outage still comes back serving.
-          </p>
-          {#if routingMode === 'http'}
-            <p class={['routing-status', { 'is-stale': fetchFailing || !configFetchedAt || Date.now() - new Date(configFetchedAt).getTime() > 60000 }]}>
-              {#if fetchFailing}
-                {#if fetchStatus === 0}
-                  Fetch failing — the worker cannot reach the control plane{fetchAttemptAt ? ` (last tried ${new Date(fetchAttemptAt).toLocaleString()})` : ''}.
-                {:else}
-                  Fetch failing — HTTP {fetchStatus}{fetchAttemptAt ? ` as of ${new Date(fetchAttemptAt).toLocaleString()}` : ''}.
-                {/if}
-                {fetchFailureHint}
-                {#if configFetchedAt}
-                  Last successful fetch {new Date(configFetchedAt).toLocaleString()}.
-                {:else}
-                  It has never fetched successfully, so its applications are still served by whatever routed them before the switch.
-                {/if}
-              {:else if configFetchedAt}
-                Last fetched {new Date(configFetchedAt).toLocaleString()}
-              {:else}
-                No fetch reported yet. If the worker has not been provisioned since the switch, re-provision it to
-                install the fetch timer; otherwise it reports its next attempt within a metrics cycle.
-              {/if}
-            </p>
-          {/if}
-        </div>
-      </div>
-
-      <div class="form-actions">
-        {#if routingMode === 'labels'}
-          <button class="btn btn-primary" onclick={() => setRoutingMode('http')} disabled={routingSaving}>
-            {routingSaving ? 'Switching…' : 'Switch to control-plane routing'}
-          </button>
-        {:else}
-          <button class="btn btn-secondary" onclick={() => setRoutingMode('labels')} disabled={routingSaving}>
-            {routingSaving ? 'Switching…' : 'Revert to container labels'}
-          </button>
-        {/if}
-      </div>
-
       <p class="oidc-intro">
-        Switching only records the intent. <strong>Re-provision the worker</strong> to install or remove the fetch
-        timer, then <strong>redeploy its applications</strong> so their labels are dropped or restored. Both modes
-        must never be live at once: two providers defining the same router name give Traefik one
-        <code class="mono-inline">Host()</code> rule with arbitrary resolution between them.
+        Traefik reads routes from <code class="mono-inline">/etc/traefik/dynamic/routes.yml</code>.
+        The worker checks Rudder every 10 seconds for changes to routes, rate limits and authentication.
+        It keeps the last working configuration during a control-plane outage.
       </p>
-
-      {#if routingMsg}
-        <p class={['settings-msg', { 'is-error': routingMsg.startsWith('Error') }]}>{routingMsg}</p>
-      {/if}
+      <p class={['routing-status', { 'is-stale': fetchFailing || !configFetchedAt || Date.now() - new Date(configFetchedAt).getTime() > 60000 }]}>
+        {#if fetchFailing}
+          {#if fetchStatus === 0}
+            Fetch failing — the worker cannot reach the control plane{fetchAttemptAt ? ` (last tried ${new Date(fetchAttemptAt).toLocaleString()})` : ''}.
+          {:else}
+            Fetch failing — HTTP {fetchStatus}{fetchAttemptAt ? ` as of ${new Date(fetchAttemptAt).toLocaleString()}` : ''}.
+          {/if}
+          {fetchFailureHint}
+          {#if configFetchedAt}
+            Last successful fetch {new Date(configFetchedAt).toLocaleString()}.
+          {:else}
+            No successful fetch yet.
+          {/if}
+        {:else if configFetchedAt}
+          Last fetched {new Date(configFetchedAt).toLocaleString()}
+        {:else}
+          No fetch reported yet. Check provisioning and the worker’s routing timer.
+        {/if}
+      </p>
 
       <div class="subsection">
         <h4>Control-plane Basic authentication</h4>
@@ -2646,22 +2534,13 @@
         </div>
       {/if}
 
-      {#if oidcEnabled && oidcClientSecretSet && routingMode === 'http'}
+      {#if oidcEnabled && oidcClientSecretSet}
         <div class="oidc-prereq">
           <h4>Delivered with the routes</h4>
           <p>
             This worker fetches its routing configuration from Rudder, and the OIDC middleware travels with it.
             Saving here takes effect within one poll — no push, no redeploy, and no window where a router
             references a middleware the worker does not have.
-          </p>
-        </div>
-      {:else if oidcEnabled && oidcClientSecretSet && !oidcAppliedAt}
-        <div class="oidc-prereq is-warning">
-          <h4>Not yet pushed to Traefik</h4>
-          <p>
-            This configuration is saved but has not reached the worker. Deployments are blocked until you click
-            <strong>Apply to Traefik</strong> — deploying now would either take applications offline or publish
-            them without authentication.
           </p>
         </div>
       {/if}
@@ -2736,12 +2615,6 @@
           <button class="btn btn-primary" onclick={saveOidcSettings} disabled={oidcSaving}>
             {oidcSaving ? 'Saving…' : 'Save Settings'}
           </button>
-          {#if oidcEnabled && oidcClientSecretSet && routingMode !== 'http'}
-            <button class="btn btn-secondary" onclick={() => showOidcApplyPrompt = true} disabled={oidcApplying}
-              title="Push OIDC config to Traefik on this worker via SSH (takes effect immediately, no redeploy needed)">
-              {oidcApplying ? 'Applying…' : 'Apply to Traefik'}
-            </button>
-          {/if}
           {#if oidcClientSecretSet || oidcProviderUrl}
             <button class="btn btn-outline-danger" onclick={clearOidcSettings}>Clear OIDC</button>
           {/if}
@@ -2749,9 +2622,6 @@
 
         {#if oidcSaveMsg}
           <p class={['settings-msg', { 'is-error': oidcSaveMsg.startsWith('Error') }]}>{oidcSaveMsg}</p>
-        {/if}
-        {#if oidcApplyMsg}
-          <p class={['settings-msg', { 'is-error': oidcApplyMsg.startsWith('Error') }]}>{oidcApplyMsg}</p>
         {/if}
       </div>
     </div>
@@ -2794,16 +2664,6 @@
       </div>
     </div>
 
-    {#if showOidcApplyPrompt}
-      <SshKeyPrompt
-        workerId={workerId}
-        title="Apply OIDC Config to Traefik"
-        description="Provide your SSH private key to push the updated OIDC middleware configuration to this worker. Traefik hot-reloads the change within seconds — no restart or redeploy needed."
-        submitLabel="Apply"
-        onsubmit={(key) => applyOidcToTraefik(key)}
-        oncancel={() => showOidcApplyPrompt = false}
-      />
-    {/if}
   {/if}
 </div>
 
@@ -3339,21 +3199,6 @@
   .oidc-prereq ol { margin: 0; padding-left: 20px; display: flex; flex-direction: column; gap: 8px; }
   .oidc-prereq p { margin: 0; }
   .oidc-prereq.is-warning { border-left-color: var(--warning, #e0a030); }
-  .routing-modes { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 12px; margin: 12px 0 16px; }
-  .routing-mode {
-    padding: 14px 16px;
-    border: 1px solid var(--border-default);
-    border-radius: 8px;
-    background: var(--bg-overlay, rgba(0, 0, 0, 0.1));
-    font-size: 13px;
-    line-height: 1.6;
-    color: var(--text-secondary);
-    opacity: 0.65;
-  }
-  .routing-mode.is-active { opacity: 1; border-color: var(--accent, #4a9eff); }
-  .routing-mode h4 { margin: 0 0 8px; font-size: 13px; color: var(--text-primary); display: flex; align-items: center; gap: 8px; }
-  .routing-mode p { margin: 0 0 6px; }
-  .routing-badge { font-size: 10px; text-transform: uppercase; letter-spacing: 0.06em; padding: 2px 7px; border-radius: 10px; background: var(--accent, #4a9eff); color: #fff; font-weight: 600; }
   .routing-status { font-family: var(--font-mono); font-size: 12px; color: var(--text-secondary); line-height: 1.5; }
   .routing-status.is-stale { color: var(--warning, #e0a030); }
   .provision-warning {

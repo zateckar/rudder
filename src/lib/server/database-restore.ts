@@ -7,7 +7,7 @@ import * as schema from '../db/schema';
 import { resolveMigrationsDir } from './paths';
 import { createHash, randomUUID } from 'node:crypto';
 import {
-  closeSync, constants, copyFileSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync,
+  closeSync, constants, copyFileSync, existsSync, fsyncSync, mkdirSync, openSync, readSync, readFileSync,
   renameSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
@@ -23,7 +23,18 @@ const REQUIRED_TABLES = ['users', 'teams', 'applications', 'workers'];
 const MAGIC = Buffer.from('SQLite format 3\0', 'latin1');
 const journalPath = (dbPath: string) => `${dbPath}.restore-pending.json`;
 export const hasPendingDatabaseRestore = (dbPath: string): boolean => existsSync(journalPath(dbPath));
-const checksum = (path: string) => createHash('sha256').update(readFileSync(path)).digest('hex');
+function checksum(path: string): string {
+  const hash = createHash('sha256');
+  const buffer = Buffer.allocUnsafe(256 * 1024);
+  const fd = openSync(path, 'r');
+  try {
+    let count: number;
+    while ((count = readSync(fd, buffer, 0, buffer.length, null)) > 0) {
+      hash.update(buffer.subarray(0, count));
+    }
+    return hash.digest('hex');
+  } finally { closeSync(fd); }
+}
 
 function syncDirectory(path: string): void {
   // Windows does not expose directory fsync through Node's filesystem API.
@@ -51,8 +62,13 @@ function saveJournal(dbPath: string, journal: RestoreJournal): void {
 
 /** Opens a standalone snapshot read-only, before any live file is touched. */
 export function validateRestoreDatabase(path: string, requireCurrentSchema = true): void {
-  const header = readFileSync(path).subarray(0, MAGIC.length);
-  if (!header.equals(MAGIC)) throw new Error('Backup is not a SQLite database (wrong header)');
+  const header = Buffer.alloc(MAGIC.length);
+  const fd = openSync(path, 'r');
+  try {
+    if (readSync(fd, header, 0, header.length, 0) !== header.length || !header.equals(MAGIC)) {
+      throw new Error('Backup is not a SQLite database (wrong header)');
+    }
+  } finally { closeSync(fd); }
   const candidate = new Database(path, { readonly: true, create: false });
   try {
     const result = candidate.query('PRAGMA integrity_check').all() as Record<string, unknown>[];
@@ -90,24 +106,50 @@ function prepareRestoreDatabase(path: string): void {
   try { fsyncSync(fd); } finally { closeSync(fd); }
 }
 
-/** Publish one validated pending restore. The live connection and WAL are untouched. */
-export function stageDatabaseRestore(dbPath: string, bytes: Uint8Array): void {
-  if (existsSync(journalPath(dbPath))) {
+function requireNoRestore(dbPath: string): void {
+  if (hasPendingDatabaseRestore(dbPath)) {
     throw new Error('A database restore is already pending. Restart the server to apply it first.');
   }
-  mkdirSync(dirname(dbPath), { recursive: true });
+}
+
+/** Stage Azure chunks directly on the database volume. The journal owns only a complete, validated file. */
+export async function stageDatabaseRestoreStream(
+  dbPath: string, body: ReadableStream<Uint8Array>, length?: number,
+): Promise<void> {
   const candidate = `${basename(dbPath)}.restore-${randomUUID()}.db`;
   const path = join(dirname(dbPath), candidate);
-  let published = false;
+  const reader = body.getReader();
+  let created = false;
+  let publishing = false;
   try {
-    writeDurably(path, bytes);
+    requireNoRestore(dbPath);
+    mkdirSync(dirname(dbPath), { recursive: true });
+    const fd = openSync(path, 'wx', 0o600);
+    created = true;
+    try {
+      let received = 0;
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        received += value.byteLength;
+        if (length !== undefined && received > length) throw new Error('Backup exceeds advertised length');
+        writeFileSync(fd, value);
+      }
+      if (length !== undefined && received !== length) throw new Error('Backup length mismatch');
+      fsyncSync(fd);
+    } finally { closeSync(fd); }
+
+    // Another request could have finished during a read. No await through publication.
+    requireNoRestore(dbPath);
     prepareRestoreDatabase(path);
-    saveJournal(dbPath, { version: 1, candidate, sha256: checksum(path), phase: 'staged' });
-    published = true;
+    const sha256 = checksum(path);
+    publishing = true;
+    saveJournal(dbPath, { version: 1, candidate, sha256, phase: 'staged' });
   } finally {
-    // Once the journal exists startup owns this file, including when a final
-    // directory sync failed. Removing it would leave an unrecoverable journal.
-    if (!published && !existsSync(journalPath(dbPath)) && existsSync(path)) unlinkSync(path);
+    // A directory sync may fail after the journal rename. Leave that candidate for startup.
+    void reader.cancel().catch(() => {});
+    reader.releaseLock();
+    if (created && (!publishing || !hasPendingDatabaseRestore(dbPath))) unlinkSync(path);
   }
 }
 

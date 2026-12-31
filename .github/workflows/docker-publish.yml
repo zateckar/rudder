@@ -52,6 +52,26 @@ jobs:
       - name: Check production build on Linux
         run: bun run build
 
+      # Experimental candidate only. No release image uses these artifacts.
+      - name: Qualify Bun AOT on Linux
+        continue-on-error: true
+        run: |
+          candidate=$(mktemp -d)
+          bun build --compile --aot --asset=build/client server.js --outfile "$candidate/rudder"
+          mkdir -p "$candidate/node_modules/monaco-editor"
+          cp -r node_modules/monaco-editor/min "$candidate/node_modules/monaco-editor/"
+          cp -r drizzle "$candidate/"
+          version=$(bun -p "require('./node_modules/monaco-editor/package.json').version")
+          export ADMIN_PASSWORD=$(openssl rand -hex 24)
+          export DATABASE_URL="$candidate/data/rudder.db" RUDDER_BACKGROUND_JOBS=off
+          export HOST=127.0.0.1 PORT=7244 NODE_ENV=production
+          (cd "$candidate" && exec ./rudder) &
+          pid=$!
+          trap 'kill "$pid" || true' EXIT
+          python3 scripts/smoke-release.py "http://$HOST:$PORT" "$version"
+          test -s "$DATABASE_URL"
+          du -sk "$candidate/rudder"
+
   worker-runtime:
     name: Worker runtime (Go)
     runs-on: ubuntu-latest
@@ -146,10 +166,19 @@ jobs:
           container=$(docker run --detach --publish 127.0.0.1::3000 --env NODE_ENV=production --env ADMIN_PASSWORD "$image")
           trap 'docker logs "$container"; docker rm --force "$container" >/dev/null' EXIT
           address=$(docker port "$container" 3000/tcp)
-          curl --fail --silent --show-error --connect-timeout 2 --max-time 5 \
-            --retry 20 --retry-delay 1 --retry-max-time 30 --retry-all-errors \
-            "http://$address/api/health"
-          curl --fail --silent --show-error --max-time 5 "http://$address/login" --output /dev/null
+          docker exec "$container" sh -ec '
+            test -x /usr/bin/ssh
+            for pkg in typescript vite drizzle-kit bun-types @xterm monaco-editor/esm; do
+              test ! -e "node_modules/$pkg"
+            done
+            for arch in amd64 arm64; do
+              test -s "worker-assets/$arch.checksums"
+              test -s "worker-assets/$arch.tar.gz"
+            done
+            du -sk node_modules build
+          '
+          version=$(docker exec "$container" bun -p "require('./node_modules/monaco-editor/package.json').version")
+          python3 scripts/smoke-release.py "http://$address" "$version"
 
       - name: Push the tested release image
         if: github.event_name != 'pull_request'

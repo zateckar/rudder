@@ -101,29 +101,6 @@ export const workers = sqliteTable('workers', {
    * login ends at "invalid redirect_uri".
    */
   oidcCallbackPath: text('oidc_callback_path'),
-  /**
-   * When the current OIDC config was last written to the worker's Traefik.
-   * Cleared whenever the config changes.  Deploys refuse to attach
-   * `global-oidc@file` while this is null, because a router referencing a
-   * middleware that does not exist on the worker is dropped by Traefik — the
-   * app would 404 rather than prompt for login.
-   */
-  oidcAppliedAt: integer('oidc_applied_at', { mode: 'timestamp' }),
-  /**
-   * Where this worker's Traefik gets its routing configuration.
-   *
-   * `labels` — stamped into container labels at creation time, read by
-   *   Traefik's docker provider. The original design; a routing change needs a
-   *   redeploy.
-   * `http` — generated from this database and fetched by the worker into
-   *   `/etc/traefik/dynamic/routes.yml`, where the file provider picks it up.
-   *
-   * A worker must be wholly in one mode: both providers defining the same
-   * router name would produce two routers with one `Host()` rule and arbitrary
-   * resolution between them. Per-worker so the cutover can be watched on one
-   * machine before the fleet follows.
-   */
-  routingMode: text('routing_mode', { enum: ['labels', 'http'] }).notNull().default('labels'),
   networkPolicy: text('network_policy', { mode: 'json' }).$type<import('../network-access').NetworkPolicy>(),
   /** Bearer token the worker presents to the config endpoint, encrypted at rest. */
   configToken: text('config_token'),
@@ -163,7 +140,7 @@ export const workers = sqliteTable('workers', {
    * - `configFetchDetail` — one of `ok`, `no-routes`, `transport`, `http`,
    *   `not-a-document`, `no-token`.
    *
-   * Null on labels-mode workers and on any worker that has not reported yet.
+   * Null on any worker that has not reported yet.
    */
   configFetchStatus: integer('config_fetch_status'),
   configFetchDetail: text('config_fetch_detail'),
@@ -373,7 +350,7 @@ export const containers = sqliteTable('containers', {
    * recreating it — image, entrypoint, command, environment, mounts, resource
    * limits, health check, restart policy.
    *
-   * Deliberately excludes everything a worker in `http` routing mode now fetches
+   * Deliberately excludes everything the worker fetches
    * live: the domain, router name, rate limits, auth mode and middleware chain.
    * That exclusion is the point. Without it the reconciler would call a
    * container stale — and therefore want a new generation — every time someone
@@ -409,7 +386,7 @@ export const containers = sqliteTable('containers', {
   createdAt: integer('created_at', { mode: 'timestamp' }).notNull(),
   updatedAt: integer('updated_at', { mode: 'timestamp' }).notNull(),
 }, (t) => [
-  // Every http-mode worker's routing config fetch runs `WHERE worker_id`, on a
+  // Every worker's routing config fetch runs `WHERE worker_id`, on a
   // timer measured in seconds; `WHERE application_id` runs several times per
   // deploy and on every application page. Both were full scans.
   index('containers_worker_idx').on(t.workerId),

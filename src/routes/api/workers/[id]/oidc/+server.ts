@@ -24,7 +24,6 @@ function publicOidcState(worker: typeof workers.$inferSelect) {
     oidcClientId: worker.oidcClientId,
     oidcClientSecretSet: !!worker.oidcClientSecret,
     oidcEncryptionKeySet: !!worker.oidcEncryptionKey,
-    oidcAppliedAt: worker.oidcAppliedAt,
     // Resolved rather than raw, so the form shows the path actually in force
     // instead of an empty box meaning "the default, whatever that is".
     oidcCallbackPath: resolveCallbackPath(worker.oidcCallbackPath),
@@ -86,9 +85,6 @@ export const PUT: RequestHandler = route(async (event) => {
     oidcClientId: oidcClientId || null,
     // Blank clears it back to the default rather than storing an empty path.
     oidcCallbackPath: oidcCallbackPath || null,
-    // Any change invalidates what is currently deployed on the worker, so the
-    // operator has to push it again before deploys will attach the middleware.
-    oidcAppliedAt: null,
   };
 
   // Only update secret if a new one is provided (empty string = keep existing)
@@ -128,7 +124,6 @@ export const DELETE: RequestHandler = route(async (event) => {
     oidcClientSecret: null,
     oidcEncryptionKey: null,
     oidcCallbackPath: null,
-    oidcAppliedAt: null,
   }).where(eq(workers.id, workerId));
 
   return json({ success: true });

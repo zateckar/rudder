@@ -26,7 +26,7 @@
 
   onMount(async () => {
     const loader = (await import('@monaco-editor/loader')).default;
-    loader.config({ paths: { vs: '/monaco-editor/min/vs' } });
+    loader.config({ paths: { vs: `/monaco-editor/${import.meta.env.MONACO_VERSION}/min/vs` } });
     monacoRef = await loader.init();
 
     editor = monacoRef.editor.create(editorContainer, {

@@ -1,12 +1,11 @@
+import { generateProvisioningScript } from '#lib/server/provisioning/index.ts';
 import { forgetWorkerInfo } from '#lib/server/worker-info-cache.ts';
 import { json } from '@sveltejs/kit';
 import { db } from '#lib/db/index.ts';
 import { workers } from '#lib/db/schema.ts';
 import { eq } from 'drizzle-orm';
 import { executeSSHCommand, testSSHConnection } from '#lib/server/ssh.ts';
-import { generateProvisioningScript, type ProvisioningOptions } from '#lib/server/provisioning/index.ts';
-import { readRuntimePackage, runtimeArchitecture } from '#lib/server/provisioning/worker-runtime-package.ts';
-import { routeGroupsForWorker, tokenForwardingApps } from '#lib/server/traefik-config.ts';
+import { packageForInventory, runtimeArchitecture, runtimeInventoryCommand } from '#lib/server/provisioning/worker-runtime-package.ts';
 import { env } from '#lib/server/env.ts';
 import { randomBytes } from 'crypto';
 import { withLock, LockError } from '#lib/server/locks.ts';
@@ -14,7 +13,6 @@ import type { RequestHandler } from './$types';
 import { parseJsonBody, schemas } from '#lib/server/validation.ts';
 import { requireAdminUser, route } from '#lib/server/auth.ts';
 import { encryptField, decryptField } from '#lib/server/encryption.ts';
-import { normalizeOidcSecret } from '#lib/server/oidc.ts';
 import { workerTargetError } from '#lib/server/ssh-target.ts';
 import { domainFormatError } from '#lib/server/domains.ts';
 import { redactProvisioningOutput } from '#lib/server/redaction.ts';
@@ -66,11 +64,6 @@ interface RoutingFetchState {
   detail: string;
 }
 
-/**
- * Read the `ROUTING_FETCH_STATE=` marker the provisioning script emits in http
- * routing mode. Absent for labels-mode workers and for workers provisioned by
- * an older script, both of which are "nothing to report" rather than a failure.
- */
 function parseRoutingFetchState(stdout: string): RoutingFetchState | null {
   const match = stdout.match(/^ROUTING_FETCH_STATE=(.+)$/m);
   if (!match?.[1]) return null;
@@ -116,14 +109,7 @@ function describeRoutingFetchFailure(state: RoutingFetchState, endpoint: string)
   if (state.code === 401) {
     return (
       `${prefix}: the control plane answered 401. The worker's token does not match the stored one. ` +
-      `Re-provision to reissue it, and do not switch the routing mode afterwards — that used to rotate the ` +
-      `token without delivering it. Applications stay on their existing routes until the fetch succeeds.`
-    );
-  }
-  if (state.code === 409) {
-    return (
-      `${prefix}: the control plane answered 409, meaning it has this worker in labels routing mode. ` +
-      `Switch it to control-plane routing and provision again.`
+        `Re-provision to reissue the token.`
     );
   }
   if (state.detail === 'not-a-document') {
@@ -195,6 +181,9 @@ export const POST: RequestHandler = route(async (event) => {
           return json({ error: `Worker cannot be provisioned: ${fieldError}` }, { status: 400 });
         }
 
+        const unreachable = checkPublicUrlReachable();
+        if (unreachable) return json({ error: unreachable }, { status: 400 });
+
         const privateKey = adHocKey;
 
         // No temp key file is written here. `testSSHConnection` and
@@ -204,12 +193,13 @@ export const POST: RequestHandler = route(async (event) => {
         // the whole run — which, with the 900 s stdin timeout on the
         // provisioning command, is up to fifteen minutes.
         try {
-          const canConnect = await testSSHConnection({
+          const sshTarget = {
             host: worker.hostname,
             port: worker.sshPort,
             username: worker.sshUser,
             privateKey,
-          });
+          };
+          const canConnect = await testSSHConnection(sshTarget);
 
           console.log('SSH connection test result:', canConnect);
 
@@ -221,121 +211,12 @@ export const POST: RequestHandler = route(async (event) => {
           const bouncerKey =
             decryptField(worker.crowdsecBouncerKey) || randomBytes(20).toString('hex');
 
-          // Only ship an OIDC middleware when it can actually be built: the
-          // plugin needs a base domain for the shared callback host and a
-          // 32-character secret, and a middleware that fails to build makes
-          // Traefik discard the whole dynamic file.
-          const oidcComplete = !!(
-            worker.oidcEnabled &&
-            worker.oidcProviderUrl &&
-            worker.oidcClientId &&
-            worker.oidcClientSecret &&
-            worker.baseDomain
-          );
-          const oidcClientSecret = oidcComplete ? decryptField(worker.oidcClientSecret) : null;
-          const oidcSecret = oidcComplete
-            ? normalizeOidcSecret(decryptField(worker.oidcEncryptionKey))
-            : null;
-
-          if (oidcSecret?.rotated) {
-            await db.update(workers)
-              .set({ oidcEncryptionKey: encryptField(oidcSecret.secret) })
-              .where(eq(workers.id, worker.id));
-          }
-
-          const workerOidcConfig = (oidcComplete && oidcClientSecret && oidcSecret)
-            ? {
-                providerURL: worker.oidcProviderUrl!,
-                clientID: worker.oidcClientId!,
-                clientSecret: oidcClientSecret,
-                secret: oidcSecret.secret,
-                callbackPath: worker.oidcCallbackPath,
-              }
-            : undefined;
-
-          // Workers in http routing mode fetch their routes from the control
-          // plane, so provisioning has to plant an endpoint and a credential.
-          // Refuse rather than provision a worker that will quietly serve
-          // nothing because it cannot reach us.
-          let routingConfig: ProvisioningOptions['routingConfig'];
-          if (worker.routingMode === 'http') {
-            const unreachable = checkPublicUrlReachable();
-            if (unreachable) {
-              await db.update(workers).set({ status: 'error' }).where(eq(workers.id, workerId));
-              return json({ error: unreachable }, { status: 400 });
-            }
-          }
-
-          // Minted for every worker, not only http-mode ones.
-          //
-          // It started life as the bearer credential for the routing-config
-          // endpoint, which only http-mode workers fetch. But it is now also what
-          // /api/workers/register uses to tell which worker is calling, and that
-          // endpoint serves both modes — issuing it conditionally left every
-          // worker in the default `labels` mode unable to self-register, with
-          // re-provisioning no help because it would not mint one either.
-          //
-          // Re-provisioning rotates it: the old one may be on a host that is
-          // being rebuilt, and nothing else depends on its value.
           const workerToken = generateConfigToken();
-          await db.update(workers)
-            .set({ configToken: encryptField(workerToken) })
-            .where(eq(workers.id, workerId));
 
-          if (worker.routingMode === 'http') {
-            routingConfig = {
-              endpoint: configEndpointUrl(worker.id, env.PUBLIC_URL),
-              token: workerToken,
-              // Credentials for a proxy in front of the control plane, if the
-              // deployment has one. Read fresh from the database on every run,
-              // so changing them in the UI and re-provisioning is all it takes.
-              basicUser: worker.configBasicUser,
-              basicPassword: decryptField(worker.configBasicPassword),
-            };
-          }
-
-          // AppSec exclusions go to every worker, not only http-mode ones: which
-          // CRS rules an application is exempt from has nothing to do with how
-          // Traefik learns its routes. Skipped when there is no PUBLIC_URL to hand
-          // out, or when the one set cannot be reached safely (see below).
-          // The same https and non-loopback rule as the routing endpoint, because
-          // the worker sends this token there. An http PUBLIC_URL would send it in
-          // clear text. This is skipped with a warning rather than refused: AppSec
-          // exclusions are not a reason to block provisioning. With no endpoint the
-          // script removes appsec-config.env and stops the timer, but leaves the
-          // installed rudder-exclusions.yaml alone: the worker keeps the exclusions
-          // it last fetched, and only stops picking up changes.
-          const appsecUnreachable = env.PUBLIC_URL ? checkPublicUrlReachable(env.PUBLIC_URL) : null;
-          if (appsecUnreachable) {
-            console.warn(`AppSec exclusions not provisioned: ${appsecUnreachable}`);
-          }
-          const appsecConfig = env.PUBLIC_URL && !appsecUnreachable
-            ? {
-                endpoint: appsecEndpointUrl(worker.id, env.PUBLIC_URL),
-                token: workerToken,
-                basicUser: worker.configBasicUser,
-                basicPassword: decryptField(worker.configBasicPassword),
-              }
-            : undefined;
-
-          // The file this script writes is what `oidcAppliedAt` below claims is
-          // in place, so it has to carry the per-application token middlewares
-          // too — a re-provision that dropped them would leave those routers
-          // naming a middleware Traefik does not have.
-          const oidcTokenApps = workerOidcConfig
-            ? tokenForwardingApps(await routeGroupsForWorker(worker.id), true)
-            : [];
-
-          const sshTarget = {
-            host: worker.hostname,
-            port: worker.sshPort,
-            username: worker.sshUser,
-            privateKey,
-          };
           // Ask first so the script carries one runtime package rather than
           // both. An unknown answer sends none, and the script reports that.
-          const machine = await executeSSHCommand(sshTarget, 'uname -m').catch(() => null);
-          const architecture = machine?.exitCode === 0 ? runtimeArchitecture(machine.stdout) : undefined;
+          const machine = await executeSSHCommand(sshTarget, runtimeInventoryCommand).catch(() => null);
+          const architecture = machine?.exitCode === 0 ? runtimeArchitecture(machine.stdout.split('\n')[0]) : undefined;
           if (!architecture) {
             console.warn(`[provision] Could not identify a supported architecture for worker ${worker.name}; ` +
               'skipping the app runtime package.');
@@ -344,16 +225,21 @@ export const POST: RequestHandler = route(async (event) => {
           const script = generateProvisioningScript(worker.name, {
             baseDomain: worker.baseDomain || undefined,
             bouncerKey,
-            oidcConfig: workerOidcConfig,
-            oidcTokenApps,
             sshPort: worker.sshPort,
-            routingConfig,
-            workerToken,
-            appsecConfig,
-            runtimePackage: architecture ? await readRuntimePackage(architecture) : undefined,
+            controlPlane: {
+              endpoint: configEndpointUrl(worker.id, env.PUBLIC_URL),
+              appsecEndpoint: appsecEndpointUrl(worker.id, env.PUBLIC_URL),
+              token: workerToken,
+              basicUser: worker.configBasicUser,
+              basicPassword: decryptField(worker.configBasicPassword),
+            },
+            runtimePackage: architecture && machine ? await packageForInventory(machine.stdout) : undefined,
             applyUpdates,
           });
 
+          // Rotate only once the script and worker package are ready to send.
+          await db.update(workers).set({ configToken: encryptField(workerToken) })
+            .where(eq(workers.id, workerId));
           const result = await executeSSHCommand(sshTarget, `sudo bash -s`, script);
 
           // The script echoes the mTLS client key and the bouncer key on stdout;
@@ -415,23 +301,14 @@ export const POST: RequestHandler = route(async (event) => {
               podmanClientKey: encryptField(certs.clientKey),
             } : {}),
             crowdsecBouncerKey: encryptField(storedBouncerKey),
-            // Provisioning writes global-oidc.yml itself when the config is
-            // complete, so deploys may attach the middleware from now on.
-            ...(workerOidcConfig ? { oidcAppliedAt: new Date() } : {}),
             provisionedAt: new Date(),
             lastSeenAt: new Date(),
           }).where(eq(workers.id, workerId));
           forgetWorkerInfo(workerId);
 
-          // A failed routing fetch is reported, not buried in the log tail.
-          //
-          // The script warns and carries on by design — the worker keeps serving
-          // whatever it already had, which is the right behaviour — but the
-          // response used to say "Worker provisioned successfully" regardless.
-          // An operator who then redeploys, which is the documented next step,
-          // drops the container labels that were the only thing still routing.
-          const routingFetch = parseRoutingFetchState(result.stdout);
-          if (routingFetch && !routingFetch.ok) {
+          const routingFetch = parseRoutingFetchState(result.stdout) ??
+            { code: 0, ok: false, detail: 'no-state' };
+          if (!routingFetch.ok) {
             const endpoint = configEndpointUrl(worker.id, env.PUBLIC_URL);
             await db
               .update(workers)

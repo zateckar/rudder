@@ -25,7 +25,7 @@ function secretsMatch(a: string, b: string): boolean {
  * The per-worker `configToken` — issued at provisioning time, and also the
  * credential for `/api/workers/[id]/traefik-config` — is what says which worker
  * is calling. The worker reads it from `/etc/rudder/worker.env`, which
- * provisioning writes in both routing modes for exactly this reason.
+ * provisioning writes for exactly this reason.
  *
  * A worker with no token cannot self-register. Re-provision it: that mints one.
  */

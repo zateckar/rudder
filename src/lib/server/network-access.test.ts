@@ -4,7 +4,6 @@ import { db } from '#lib/db/index.ts';
 import { applications, containers, teamMembers, teams, users, workers } from '#lib/db/schema.ts';
 import { GET as readTeam, PUT as writeTeam } from '../../routes/api/applications/[id]/network-access/+server';
 import { GET as readWorker, PUT as writeWorker } from '../../routes/api/workers/[id]/network-access/+server';
-import { PUT as changeMode } from '../../routes/api/workers/[id]/routing-mode/+server';
 import { networkDenialRule, networkPolicyView, parseNetworkPolicy } from './network-access';
 import { acknowledgeRoutingSnapshot, routingSnapshot } from './routing-convergence';
 
@@ -42,7 +41,7 @@ beforeAll(() => {
   db.insert(teamMembers).values({ teamId, userId: memberId, joinedAt: now }).run();
   db.insert(workers).values([workerId, oldWorkerId].map((id) => ({
     id, name: id, hostname: id, sshUser: 'root', podmanApiUrl: 'http://127.0.0.1:1',
-    routingMode: 'http' as const, createdAt: now,
+    createdAt: now,
   }))).run();
   db.insert(applications).values([appId, otherAppId].map((id) => ({
     id, name: id, teamId, workerId, manifest: 'nginx', createdAt: now, updatedAt: now,
@@ -89,9 +88,6 @@ describe('network access', () => {
     expect((await writeTeam(event(appId, 'admin', input))).status).toBe(403);
     expect((await writeWorker(event(workerId, 'member', input, appId))).status).toBe(403);
     expect((await writeWorker(event(workerId, 'admin', input, 'unknown'))).status).toBe(404);
-    db.update(workers).set({ routingMode: 'labels' }).where(eq(workers.id, oldWorkerId)).run();
-    expect((await writeTeam(event(appId, 'member', input))).status).toBe(409);
-    db.update(workers).set({ routingMode: 'http' }).where(eq(workers.id, oldWorkerId)).run();
     const before = await routingSnapshot(oldWorkerId);
     expect((await writeTeam(event(appId, 'member', input))).status).toBe(200);
     expect((await writeTeam(event(appId, 'member', input))).status).toBe(409);
@@ -119,7 +115,6 @@ describe('network access', () => {
     expect((await (await readTeam(event(appId, 'member'))).json()).status).toBe('applied');
     const workerView = await (await readWorker(event(oldWorkerId, 'admin'))).json();
     expect(workerView.applications.find((item: any) => item.id === appId).admin.policy).toEqual(adminPolicy);
-    expect((await changeMode(event(oldWorkerId, 'admin', { routingMode: 'labels' }))).status).toBe(409);
 
     db.update(containers).set({ routerName: 'legacy-router' }).where(eq(containers.workerId, workerId)).run();
     const legacy = JSON.parse((await routingSnapshot(workerId)).body).http;

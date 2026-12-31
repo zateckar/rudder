@@ -54,7 +54,7 @@ fi
 # cannot authenticate to it has no other channel. Carried here because the
 # metrics endpoint authenticates the other way round — Rudder presents a client
 # certificate to the worker — so it keeps working when the config token does
-# not. Absent on labels-mode workers and on any worker whose fetch has never
+# not. Absent on any worker whose fetch has never
 # run, which stays distinct from "fetched and failed".
 routing_state=""
 if [ -r /var/lib/rudder/routing-fetch.json ]; then

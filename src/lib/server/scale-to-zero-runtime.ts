@@ -40,7 +40,7 @@ function assertEnabled(generation: Generation, bundleHash: string) {
   const app = db.select().from(applications).where(eq(applications.id, generation.applicationId)).get();
   const worker = db.select().from(workers).where(eq(workers.id, generation.workerId)).get();
   if (app?.scaleToZeroIdleMinutes == null || app.desiredStatus !== 'running' || app.workerId !== generation.workerId ||
-      worker?.routingMode !== 'http' || !generation.armedBundle || generation.armedBundle !== bundleHash ||
+      !worker || !generation.armedBundle || generation.armedBundle !== bundleHash ||
       worker.configAppliedHash !== bundleHash) {
     throw new RuntimeConflict('Scale to zero is not armed for this deployment.');
   }

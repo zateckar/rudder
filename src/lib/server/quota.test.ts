@@ -1,3 +1,4 @@
+import { acknowledgeRoutes } from '../../../test/routing';
 import { afterAll, beforeAll, beforeEach, expect, test } from 'bun:test';
 import { eq } from 'drizzle-orm';
 import { db } from '#lib/db/index.ts';
@@ -63,7 +64,7 @@ beforeAll(async () => {
     if (path === '/containers/create') return Response.json({ Id: `quota-created-${crypto.randomUUID()}`, Warnings: [] });
     if (path.endsWith('/json') && path.startsWith('/containers/')) return Response.json({
       Id: path.split('/')[2], Name: '/quota', Config: { Image: 'nginx:latest', Labels: { 'rudder.managed': 'true' } },
-      State: { Running: true, Status: 'running', ExitCode: 0 },
+      State: { Running: true, Health: { Status: 'healthy' }, Status: 'running', ExitCode: 0 },
       HostConfig: { Memory: inspectedMemory, CpuQuota: 50_000, CpuPeriod: 100_000 },
     });
     if (path.endsWith('/wait')) return Response.json({ StatusCode: 0 });
@@ -73,7 +74,7 @@ beforeAll(async () => {
   db.insert(teams).values({ id: teamId, name: teamId, slug: teamId, createdAt: new Date(), updatedAt: new Date() }).run();
   db.insert(users).values({ ...auth.user, createdAt: new Date(), updatedAt: new Date() }).run();
   for (const id of workerIds) db.insert(workers).values({ id, name: id, hostname: 'localhost', sshUser: 'root', status: 'online',
-    routingMode: 'labels', podmanApiUrl: `http://localhost:${server.port}`, createdAt: new Date() }).run();
+    podmanApiUrl: `http://localhost:${server.port}`, createdAt: new Date() }).run();
   const token = await createSession(userId);
   cookies = { get: () => token };
 });
@@ -113,6 +114,7 @@ test('application creation admits one synchronous check-and-insert at the remain
 
 test('actual Compose plan count is checked inside the shared deploy before any worker request', async () => {
   const id = app({ type: 'compose', manifest: 'services:\n  web:\n    image: nginx\n  api:\n    image: nginx\n  db:\n    image: redis' });
+  await acknowledgeRoutes(workerIds[0]);
   setQuota({ maxContainers: 2 });
   expect(await executeApplicationDeploy(id)).toMatchObject({ success: false, statusCode: 403 });
   expect(calls).toEqual([]);
@@ -125,6 +127,7 @@ test('webhooks reach the same quota gate and cannot create a multi-service plan'
   webhookIds.push(hookId);
   db.insert(deployWebhooks).values({ id: hookId, applicationId: id, token: hashKey('quota-token'), enabled: true, createdBy: userId, createdAt: new Date() }).run();
   setQuota({ maxContainers: 1 });
+  await acknowledgeRoutes(workerIds[0]);
   const response = await webhookDeploy({ params: { id }, request: new Request('http://localhost/test', { method: 'POST', headers: { Authorization: 'Bearer quota-token' } }) });
   expect(response.status).toBe(403);
   expect(calls).toEqual([]);
@@ -158,6 +161,7 @@ test('denied scale preserves replicas and existing containers', async () => {
   const id = app();
   const oldRow = row(id);
   setQuota({ maxContainers: 1 });
+  await acknowledgeRoutes(workerIds[0]);
   const response = await scaleApplication({ params: { id }, cookies, request: new Request('http://localhost/test', { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ replicas: 3 }) }) });
   expect(response.status).toBe(403);
   expect(db.select().from(applications).where(eq(applications.id, id)).get()!.replicas).toBe(1);
@@ -229,6 +233,8 @@ test('deployments on separate workers cannot allocate the same team budget concu
   const pendingPull = new Promise<void>((resolve) => { release = resolve; });
   const pulling = new Promise<void>((resolve) => { started = resolve; });
   onPull = async () => { started(); await pendingPull; };
+  await acknowledgeRoutes(workerIds[0]);
+  await acknowledgeRoutes(workerIds[1]);
   const deploying = executeApplicationDeploy(first);
   await pulling;
   try {

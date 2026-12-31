@@ -42,7 +42,6 @@ beforeAll(async () => {
     sshUser: 'root',
     // Never contacted: `fastRollbackTargets` is pure database work.
     podmanApiUrl: 'https://podman-api.rollback.example.com',
-    routingMode: 'http',
     status: 'online',
     createdAt: now,
     updatedAt: now,

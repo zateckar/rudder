@@ -130,7 +130,6 @@ describe('parseSingle', () => {
     // hostnames, which is the opposite of load balancing.
     const containers = parse('nginx', { replicas: 3, baseDomain: 'apps.example.com' });
     expect(new Set(containers.map((c) => c.routes[0]!.domain)).size).toBe(1);
-    expect(containers.map((c) => c.routes[0]!.definesRouter)).toEqual([true, false, false]);
     // Each still advertises its own address.
     expect(containers.map((c) => c.routes[0]!.hostPort)).toEqual([31000, 31001, 31002]);
   });
@@ -157,7 +156,6 @@ describe('parseSingle', () => {
       [8080, 'websecure-1'],
     ]);
     // The second replica joins both routers rather than defining new ones...
-    expect(containers[1].routes.map((r) => r.definesRouter)).toEqual([false, false]);
     expect(containers[1].routes.map((r) => r.routerName)).toEqual(
       containers[0].routes.map((r) => r.routerName),
     );

@@ -774,6 +774,7 @@ describe('monaco asset route', () => {
   }
 
   const ESCAPES = [
+    'min/vs/../../package.json',
     '../../package.json',
     '../../data/.secrets.json',
     '../../../../../../etc/passwd',

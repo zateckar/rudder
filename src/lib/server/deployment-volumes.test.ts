@@ -1,3 +1,4 @@
+import { acknowledgeRoutes } from '../../../test/routing';
 import { afterEach, describe, expect, test } from 'bun:test';
 import { db } from '#lib/db/index.ts';
 import { applications, containers, teams, volumes, workers } from '#lib/db/schema.ts';
@@ -21,7 +22,7 @@ async function fixture() {
     await db.insert(teams).values({ id, name: id, slug: id, createdAt: now, updatedAt: now });
     cleanups.push(() => db.delete(teams).where(eq(teams.id, id)));
   }
-  await db.insert(workers).values({ id: workerId, name: workerId, hostname: 'worker.example.test', sshUser: 'root', sshPort: 22, podmanApiUrl: 'http://127.0.0.1:1', routingMode: 'labels', status: 'online', createdAt: now });
+  await db.insert(workers).values({ id: workerId, name: workerId, hostname: 'worker.example.test', sshUser: 'root', sshPort: 22, podmanApiUrl: 'http://127.0.0.1:1', status: 'online', createdAt: now });
   cleanups.push(() => { evictPodmanClient(workerId); return db.delete(workers).where(eq(workers.id, workerId)); });
   const worker = (await db.select().from(workers).where(eq(workers.id, workerId)).get())!;
   async function app(teamId = owner, changes: Partial<typeof applications.$inferInsert> = {}) {
@@ -300,6 +301,7 @@ spec:
     } });
     try {
       await db.update(workers).set({ podmanApiUrl: `http://127.0.0.1:${server.port}` }).where(eq(workers.id, f.worker.id));
+      await acknowledgeRoutes(f.worker.id);
       const result = await executeApplicationDeploy(a.id);
       expect(result.success).toBe(false);
       expect(result.statusCode).toBe(409);

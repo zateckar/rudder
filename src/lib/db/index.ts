@@ -306,8 +306,7 @@ import {
  *           crowdsecBouncerKey, oidcClientSecret, oidcEncryptionKey,
  *           configToken, configBasicPassword.
  *
- * routingMode and configFetchedAt are deliberately included — the worker page
- * shows both. So is `configBasicUser`: a username is not a credential and the
+ * The worker page shows configFetchedAt and configBasicUser. The
  * settings form has to show which one is configured. Only the password leaves.
  */
 export const safeWorkerColumns = (() => {

@@ -170,7 +170,7 @@ export function parseSingle(
       const hostPortFor = new Map(selection.bindings.map((b) => [b.containerPort, b.hostPort]));
       routes = sharedRoutes
         .filter((r) => hostPortFor.has(r.containerPort))
-        .map((r) => ({ ...r, hostPort: hostPortFor.get(r.containerPort)!, definesRouter: false }));
+        .map((r) => ({ ...r, hostPort: hostPortFor.get(r.containerPort)! }));
     }
 
     containers.push({

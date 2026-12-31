@@ -13,11 +13,14 @@ RUN set -eu; \
         CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath -buildvcs=false -ldflags="-s -w" \
           -o "/out/$arch/$binary" "./cmd/$binary"; \
       done; \
+      (cd "/out/$arch" && sha256sum rudder-app-proxy rudder-app-runtime) > "/out/$arch.checksums"; \
       tar -czf "/out/$arch.tar.gz" -C "/out/$arch" rudder-app-proxy rudder-app-runtime; \
     done
 
 # ── Build stage ──────────────────────────────────────────────────────────────
-FROM oven/bun:1.5.0-alpine@sha256:7e147893b5d516a55e86dddb9e2613c9ff255533f43d88ae870f5fc86e897645 AS builder
+FROM oven/bun:1.5.0-alpine@sha256:7e147893b5d516a55e86dddb9e2613c9ff255533f43d88ae870f5fc86e897645 AS bun-base
+
+FROM bun-base AS builder
 
 WORKDIR /app
 
@@ -33,11 +36,14 @@ COPY . .
 # Build the SvelteKit application
 RUN bun run build
 
-# Prune devDependencies after build
-RUN bun install --production --frozen-lockfile
+# A second install over the builder tree leaves development packages behind.
+FROM bun-base AS runtime-deps
+WORKDIR /app
+COPY package.json bun.lock ./
+RUN bun install --production --omit=peer --frozen-lockfile --ignore-scripts
 
 # ── Production stage ────────────────────────────────────────────────────────
-FROM oven/bun:1.5.0-alpine@sha256:7e147893b5d516a55e86dddb9e2613c9ff255533f43d88ae870f5fc86e897645 AS production
+FROM bun-base AS production
 
 WORKDIR /app
 
@@ -50,23 +56,20 @@ RUN addgroup -g 1001 -S rudder && \
 
 # Copy built application and dependencies
 COPY --from=builder --chown=rudder:rudder /app/build ./build
-COPY --from=builder --chown=rudder:rudder /app/node_modules ./node_modules
+COPY --from=runtime-deps /app/node_modules ./node_modules
+# Client code is bundled by Vite. Monaco loads its own workers and assets at runtime.
+COPY --from=builder /app/node_modules/monaco-editor/min/vs ./node_modules/monaco-editor/min/vs
+COPY --from=builder /app/node_modules/monaco-editor/package.json /app/node_modules/monaco-editor/LICENSE /app/node_modules/monaco-editor/ThirdPartyNotices.txt ./node_modules/monaco-editor/
 COPY --from=builder --chown=rudder:rudder /app/package.json ./
 # The entry point: adapter-node's own build/index.js cannot serve WebSocket
 # upgrades, so the container terminal and `kubectl exec` would hang. server.js
 # is that handler plus one `upgrade` listener.
 COPY --from=builder --chown=rudder:rudder /app/server.js ./
 
-# The migrations, applied by src/lib/db/index.ts on startup. Required: without
-# them the container comes up against an empty database and refuses to serve.
-#
-# They used deliberately not to be copied, back when this file's schema was
-# built by CREATE/ALTER statements in src/lib/db/index.ts and drizzle/ was
-# unapplied reference output. Applying them needs only drizzle-orm's migrator,
-# which is a runtime dependency and survives the production prune above;
-# drizzle-kit, which generates them, is still dev-only and still absent.
-COPY --from=builder --chown=rudder:rudder /app/drizzle ./drizzle
-COPY --from=worker-build /out/amd64.tar.gz /out/arm64.tar.gz ./worker-assets/
+# Keep the migration journal and SQL, omit development schema snapshots.
+COPY --from=builder /app/drizzle/*.sql ./drizzle/
+COPY --from=builder /app/drizzle/meta/_journal.json ./drizzle/meta/
+COPY --from=worker-build /out/amd64.tar.gz /out/arm64.tar.gz /out/*.checksums ./worker-assets/
 
 # Create data directory for SQLite database
 RUN mkdir -p /app/data && chown rudder:rudder /app/data

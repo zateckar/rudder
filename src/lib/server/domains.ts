@@ -72,15 +72,10 @@ export function routerName(appName: string, serviceName?: string): string {
  * which is global on a worker, exactly as `plannedContainerName` already notes
  * container names are.
  *
- * What that cost, in both routing modes:
- *
- * - **http** — `routeGroupsForWorker` keys its groups on this name, so the
+ * `routeGroupsForWorker` keys groups on this name. Without the application ID the
  *   second application did not get a router of its own. Its container port was
  *   appended to the *first* application's load balancer, and requests for one
  *   team's hostname were round-robined into the other team's container.
- * - **labels** — two containers declared `traefik.http.routers.web.rule` with
- *   different `Host()` rules. Traefik's docker provider treats that as a
- *   conflicting definition and drops the router, taking both applications down.
  *
  * So the application id goes in, the same eight hex digits every other
  * per-application name in the system carries. Hostnames are untouched: this is
@@ -124,7 +119,7 @@ export const DOMAIN_LABEL = /^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$/;
  *
  * This is a security check, not a politeness one. The value reaches Traefik as
  * the interior of a router rule — ``Host(`<domain>`)`` in
- * `generateTraefikLabelsForApp`, in both routing modes — and Traefik parses that
+ * `generateTraefikConfigForApp` — and Traefik parses that
  * rule as an expression. A backtick therefore closes the matcher and everything
  * after it is rule *logic*, not a hostname: `` a.example.com`) || Host(`victim.example.com ``
  * yields a second, longer router rule for a host the caller does not own.

@@ -1,3 +1,4 @@
+import type { RouteEntry } from '../traefik-config';
 import { ROUTE_ENTRYPOINTS } from '../deploy/plan';
 import type { RuntimePackage } from './worker-runtime-package';
 import { generateAppsecConfig } from '../appsec';
@@ -199,7 +200,7 @@ export function appOidcMiddlewareName(routerBase: string): string {
 }
 
 /**
- * A router base cleaned for use in a Traefik label key, with no length limit.
+ * A router base cleaned for use in a Traefik router name, with no length limit.
  *
  * `toDnsLabel` also cuts at 63 characters, which is right for a hostname and
  * wrong here: a router base carries an eight-character application id on the
@@ -215,8 +216,7 @@ function safeRouterBase(value: string): string {
  * Wrap a plugin template so it survives Traefik's own templating.
  *
  * Traefik runs every *dynamic* configuration file through Go's `text/template`
- * before parsing it, and both files this renderer feeds are dynamic ones —
- * `global-oidc.yml` on a labels-mode worker, `routes.yml` on an http-mode one.
+ * including the worker's routes.yml.
  * An unescaped `{{ .claims.email }}` is therefore evaluated by Traefik, against
  * a context that has no `claims`, and the plugin receives the empty string it
  * produced. Wrapping the expression in a raw string literal makes Traefik's
@@ -340,18 +340,7 @@ export interface AppTokenForwarding extends AppTokenHeaders {
 }
 
 /**
- * Render `/etc/traefik/dynamic/global-oidc.yml` for a worker.
- *
- * Single source of truth for the global OIDC middleware: used both when
- * provisioning a worker from scratch and when pushing a config change to a
- * running worker over SSH, so the two can never drift apart.  The same text is
- * parsed and merged into the served routing document for `http`-mode workers,
- * so the two routing modes cannot drift apart either.
- *
- * The provider URL is normalised here rather than only where it is saved: rows
- * written before that validation existed still hold discovery URLs, and a
- * worker whose OIDC has silently never worked should start working on its next
- * provisioning run rather than waiting for someone to re-save the form.
+ * Render the worker's OIDC middleware and callback for the routing snapshot.
  *
  * `tokenApps` adds one copy of the middleware per application that asked for
  * its tokens. Passing none renders exactly what this function rendered before
@@ -387,16 +376,6 @@ export interface ProvisioningOptions {
   runtimePackage?: RuntimePackage;
   baseDomain?: string;
   bouncerKey?: string;
-  oidcConfig?: GlobalOidcConfig;
-  /**
-   * Applications on this worker that forward their OAuth tokens.
-   *
-   * Provisioning writes `global-oidc.yml` and records the worker as applied, so
-   * the file it writes has to contain every middleware the routers will name —
-   * otherwise a `labels`-mode worker comes back from a re-provision with its
-   * token-forwarding applications 404ing, and nothing says the push is stale.
-   */
-  oidcTokenApps?: readonly AppTokenForwarding[];
   /** SSH port to keep open in the host firewall alongside 22. */
   sshPort?: number;
   /**
@@ -409,12 +388,8 @@ export interface ProvisioningOptions {
    * extra minutes matter.
    */
   applyUpdates?: boolean;
-  /**
-   * Routing configuration delivery, for workers in `http` routing mode. When
-   * absent the worker stays on container labels and any previously installed
-   * routes.yml is removed — the two must never both define a router.
-   */
-  routingConfig?: {
+  controlPlane: {
+    appsecEndpoint: string;
     /** Absolute URL of this worker's config endpoint on the control plane. */
     endpoint: string;
     /** Bearer token, already decrypted. */
@@ -428,52 +403,17 @@ export interface ProvisioningOptions {
     basicUser?: string | null;
     basicPassword?: string | null;
   };
-  /**
-   * This worker's own credential, planted regardless of routing mode.
-   *
-   * `POST /api/workers/register` needs it to tell which worker is calling — the
-   * shared registration secret says only that the caller is *some* worker, and
-   * the endpoint picks its target from the hostname in the body. It is the same
-   * value as `routingConfig.token` when there is one; it gets its own file
-   * because `traefik-config.env` is deleted on a labels-mode run, and workers in
-   * both modes register.
-   */
-  workerToken?: string;
-  /**
-   * CrowdSec AppSec exclusion delivery, planted regardless of routing mode.
-   *
-   * Which CRS rules an application is exempt from has nothing to do with how
-   * Traefik learns its routes, and a labels-mode worker whose users are being
-   * banned by a false positive needs this exactly as much as an http-mode one.
-   *
-   * Absent when the control plane has no `PUBLIC_URL` to hand out. The worker
-   * then keeps whatever exclusions it already has rather than losing them —
-   * `rudder-appsec-config.sh` exits quietly with no endpoint configured.
-   */
-  appsecConfig?: {
-    /** Absolute URL of this worker's AppSec config endpoint. */
-    endpoint: string;
-    /** Bearer token, already decrypted. The same worker token. */
-    token: string;
-    /** @see routingConfig.basicUser — the same proxy, the same credentials. */
-    basicUser?: string | null;
-    basicPassword?: string | null;
-  };
 }
 
 export function generateProvisioningScript(
   workerName: string,
-  options: ProvisioningOptions = {},
+  options: ProvisioningOptions,
 ): string {
   const {
     baseDomain,
     bouncerKey: bouncerKeyParam,
-    oidcConfig,
-    oidcTokenApps,
     sshPort,
-    routingConfig,
-    workerToken,
-    appsecConfig,
+    controlPlane,
     runtimePackage,
     applyUpdates = true,
   } = options;
@@ -516,9 +456,15 @@ export function generateProvisioningScript(
     ? replacePlaceholders(metricsRoutingTemplate, templateVars)
     : '';
   const crowdsecMiddleware = replacePlaceholders(crowdsecMiddlewareTemplate, templateVars);
-  const globalOidcMiddleware = (oidcConfig && baseDomain)
-    ? renderGlobalOidcConfig(baseDomain, oidcConfig, oidcTokenApps)
-    : '';
+  const { endpoint, appsecEndpoint, token, basicUser, basicPassword } = controlPlane;
+  const fetchEnv = (prefix: 'CONFIG' | 'APPSEC', url: string) => sourcedEnvBase64([
+    [prefix + '_ENDPOINT', url],
+    [prefix + '_TOKEN', token],
+    ...(basicUser ? [
+      [prefix + '_BASIC_USER', basicUser],
+      [prefix + '_BASIC_PASS', basicPassword ?? ''],
+    ] as const : []),
+  ]);
 
   // Render scripts/units that need variable substitution
   const crowdsecRegister = replacePlaceholders(crowdsecRegisterSh, templateVars);
@@ -534,35 +480,9 @@ export function generateProvisioningScript(
     BOUNCER_KEY: bouncerKey,
     BASE_DOMAIN: baseDomain || '',
     SSH_PORT: String(sshPort && sshPort > 0 ? sshPort : 22),
-    // Empty when the worker has no routing endpoint, which makes the script skip
-    // the file. Only the blob is spliced into the script, never the values.
-    CONFIG_ENV_B64: routingConfig?.endpoint
-      ? sourcedEnvBase64([
-          ['CONFIG_ENDPOINT', routingConfig.endpoint],
-          ['CONFIG_TOKEN', routingConfig.token],
-          // Present only when configured, so clearing the credentials in Rudder
-          // and re-provisioning removes them from the worker.
-          ...(routingConfig.basicUser
-            ? [
-                ['CONFIG_BASIC_USER', routingConfig.basicUser],
-                ['CONFIG_BASIC_PASS', routingConfig.basicPassword ?? ''],
-              ] as const
-            : []),
-        ])
-      : '',
-    APPSEC_ENV_B64: appsecConfig?.endpoint
-      ? sourcedEnvBase64([
-          ['APPSEC_ENDPOINT', appsecConfig.endpoint],
-          ['APPSEC_TOKEN', appsecConfig.token],
-          ...(appsecConfig.basicUser
-            ? [
-                ['APPSEC_BASIC_USER', appsecConfig.basicUser],
-                ['APPSEC_BASIC_PASS', appsecConfig.basicPassword ?? ''],
-              ] as const
-            : []),
-        ])
-      : '',
-    WORKER_TOKEN: workerToken ?? '',
+    CONFIG_ENV_B64: fetchEnv('CONFIG', endpoint),
+    APPSEC_ENV_B64: fetchEnv('APPSEC', appsecEndpoint),
+    WORKER_TOKEN: token,
     APPLY_UPDATES: applyUpdates ? '1' : '0',
     TRAEFIK_IMAGE_VERSION: PLATFORM_IMAGES.traefik.version,
     CROWDSEC_IMAGE_VERSION: PLATFORM_IMAGES.crowdsec.version,
@@ -573,7 +493,6 @@ export function generateProvisioningScript(
     METRICS_ROUTING_B64: metricsRouting ? toBase64(metricsRouting) : '',
     ROUTING_ADMIN_B64: toBase64(routingAdminTemplate),
     CROWDSEC_MIDDLEWARE_B64: toBase64(crowdsecMiddleware),
-    GLOBAL_OIDC_MIDDLEWARE_B64: globalOidcMiddleware ? toBase64(globalOidcMiddleware) : '',
     CROWDSEC_ACQUIS_B64: toBase64(crowdsecAcquisTemplate),
     CROWDSEC_APPSEC_ACQUIS_B64: toBase64(crowdsecAppsecAcquisTemplate),
     CROWDSEC_APPSEC_BASELINE_B64: toBase64(generateAppsecConfig([])),
@@ -585,7 +504,7 @@ export function generateProvisioningScript(
     // Systemd units (base64-encoded)
     PODMAN_API_SOCKET_SERVICE_B64: toBase64(podmanApiSocketUnit),
     PODMAN_API_TCP_SERVICE_B64: toBase64(podmanApiTcpUnit),
-    TRAEFIK_SERVICE_B64: toBase64(traefikContainerUnit),
+    TRAEFIK_SERVICE_B64: toBase64(replacePlaceholders(traefikContainerUnit, templateVars)),
     CROWDSEC_SERVICE_B64: toBase64(crowdsecContainer),
     CROWDSEC_REGISTER_SERVICE_B64: toBase64(crowdsecRegisterUnit),
     NETAVARK_CLEANUP_SERVICE_B64: toBase64(netavarkCleanupUnit),
@@ -616,12 +535,6 @@ export function generateProvisioningScript(
   return replacePlaceholders(provisionShTemplate, provisionVars);
 }
 
-// ── Traefik label generation ──────────────────────────────────────────
-// Generate Podman/Docker labels for Traefik routing with HTTPS, Let's Encrypt TLS-ALPN-01, and CrowdSec WAF
-// Traefik listens on port 443 only. No port 80 needed.
-// Traefik runs with host networking so it proxies to host-mapped container ports via 127.0.0.1
-// All routes are protected by CrowdSec AppSec middleware (crowdsec@file) by default.
-// Per-application rate limiting and OIDC auth can be added via options.
 export interface AppMiddlewareOptions {
   rateLimitAvg?: number;      // requests/second average (Traefik rateLimit)
   rateLimitBurst?: number;    // max burst size
@@ -662,11 +575,7 @@ export interface AppMiddlewareOptions {
 
 /**
  * Does this application's router carry the worker's global OIDC middleware?
- *
- * Exported because two places have to agree on the answer: the labels that
- * *reference* the middleware, and the renderer that *defines* the per-app copy
- * of it. If they disagreed in the direction of "referenced but not defined",
- * Traefik would drop the router and the application would 404.
+ * The route and the OIDC renderer must agree on which middleware to use.
  */
 export function usesGlobalOidc(
   globalOidcEnabled: boolean,
@@ -695,234 +604,118 @@ export function isPlainPathPrefix(path: unknown): path is string {
   );
 }
 
-/** One of an application's routes, as the label generator needs it. */
-export interface TraefikRoutePort {
-  /** `routeKey(index)` — empty for the 443 route, `p1`… for the rest. */
-  key: string;
-  /** Traefik entryPoint name, from `ROUTE_ENTRYPOINTS`. */
-  entryPoint: string;
-  /** Host port this route's service proxies to. */
-  hostPort: number;
+interface AppRouter {
+  rule: string;
+  entryPoints: string[];
+  tls: { certResolver: string };
+  service: string;
+  middlewares: string[];
 }
 
-/**
- * Router and service identifier for one route of a router base.
- *
- * Exported because the control plane's replica lookup in `traefik-config.ts` must
- * name the same services this generator defines. Two copies of this rule is how
- * replicas and extra ports silently stopped attaching for long application names.
- */
-export function routeIdentifier(routerBase: string, key: string): string {
-  return key ? `${routerBase}-${key}` : routerBase;
+interface AppService {
+  loadBalancer: {
+    servers: { url: string }[];
+    healthCheck?: { path: string; interval: string; timeout: string };
+  };
 }
 
-export function generateTraefikLabelsForApp(
-  /**
-   * The router base: normally a `traefikRouterName` identifier. It is cleaned for
-   * label keys but never cut to 63 characters, which would remove the application
-   * id from the end of a long one (see `safeRouterBase`).
-   */
+function oidcPlugin(name: string, cfg: NonNullable<AppMiddlewareOptions['authConfig']>) {
+  const scopes = cfg.scopes?.length ? [...cfg.scopes] : ['openid', 'profile', 'email'];
+  if (!scopes.includes('offline_access')) scopes.push('offline_access');
+
+  // Never interpolate arbitrary text into a Traefik matcher. One malformed prefix
+  // could append a rule that bypasses authentication for all requests.
+  const excluded = cfg.excludedURLs ?? [];
+  const paths = excluded.filter(isPlainPathPrefix);
+  if (paths.length !== excluded.length) {
+    console.warn(`[traefik] Dropped ${excluded.length - paths.length} OIDC exclusion path(s) for "${name}" that were not plain absolute paths.`);
+  }
+  return {
+    LogLevel: 'INFO',
+    Secret: cfg.sessionEncryptionKey,
+    Provider: {
+      Url: normalizeIssuerUrl(cfg.providerURL) ?? cfg.providerURL,
+      ClientId: cfg.clientID,
+      ClientSecret: cfg.clientSecret,
+      UsePkce: true,
+    },
+    // Per-app authentication uses the application's own host and registration.
+    CallbackUri: cfg.callbackURL || OIDC_CALLBACK_PATH,
+    SessionCookie: { Secure: true, HttpOnly: true, SameSite: 'lax', MaxAge: OIDC_COOKIE_MAX_AGE_SECONDS },
+    Scopes: scopes,
+    Authorization: {
+      CheckOnEveryRequest: true,
+      ...(cfg.allowedUsers?.length && { AssertClaims: [{ Name: 'email', AnyOf: cfg.allowedUsers }] }),
+    },
+    ...(paths.length && {
+      BypassAuthenticationRule: paths.map((path) => `PathPrefix(\`${path}\`)`).join(' || '),
+    }),
+  };
+}
+
+type AppMiddleware =
+  | { rateLimit: { average: number; burst: number; period: string } }
+  | { plugin: { 'traefik-oidc-auth': ReturnType<typeof oidcPlugin> } };
+
+/** The native file-provider document is the common source of routing policy. */
+export function generateTraefikConfigForApp(
   routerBase: string,
   domain: string,
-  /**
-   * A bare host port is the 443 route and nothing else — the shape every caller
-   * used before extra entryPoints existed, kept so a single-route application's
-   * labels are byte-identical to what it has been running.
-   */
-  targetPort: number | readonly TraefikRoutePort[],
-  enableWebSocket: boolean = true,
-  middlewareOpts?: AppMiddlewareOptions,
-  globalOidcEnabled: boolean = false
-): Record<string, string> {
-  const safeName = safeRouterBase(routerBase);
-  const routes: readonly TraefikRoutePort[] =
-    typeof targetPort === 'number'
-      ? [{ key: '', entryPoint: ROUTE_ENTRYPOINTS[0], hostPort: targetPort }]
-      : targetPort;
-
-  // Every route's chain: the WAF, the security headers, and the rate limit when
-  // one is set. None of these is interactive and none of them breaks a machine
-  // client, which is what makes "the extra ports are not a way around the WAF"
-  // a fact rather than a hope.
-  const middlewares: string[] = ['crowdsec@file', 'security-headers@file'];
-
-  const labels: Record<string, string> = { 'traefik.enable': 'true' };
-
-  for (const route of routes) {
-    const id = routeIdentifier(safeName, route.key);
-    // HTTPS router with Let's Encrypt TLS-ALPN-01 (no port 80 needed).
-    // Every route of a container shares the hostname and therefore the
-    // certificate; only the entryPoint and the identifier differ.
-    labels[`traefik.http.routers.${id}-secure.rule`] = `Host(\`${domain}\`)`;
-    labels[`traefik.http.routers.${id}-secure.entrypoints`] = route.entryPoint;
-    labels[`traefik.http.routers.${id}-secure.tls`] = 'true';
-    labels[`traefik.http.routers.${id}-secure.tls.certresolver`] = 'letsencrypt';
-    labels[`traefik.http.routers.${id}-secure.service`] = id;
-
-    // Service: Traefik on host network proxies to container's host-mapped port
-    labels[`traefik.http.services.${id}.loadbalancer.server.url`] =
-      `http://127.0.0.1:${route.hostPort}`;
+  routes: readonly RouteEntry[],
+  enableWebSocket = true,
+  opts?: AppMiddlewareOptions,
+  globalOidcEnabled = false,
+) {
+  const name = safeRouterBase(routerBase);
+  const routers: Record<string, AppRouter> = {};
+  const services: Record<string, AppService> = {};
+  const middlewares: Record<string, AppMiddleware> = {};
+  const shared = ['crowdsec@file', 'security-headers@file'];
+  if (opts?.rateLimitAvg && opts.rateLimitAvg > 0) {
+    const average = opts.rateLimitAvg;
+    middlewares[`${name}-ratelimit`] = {
+      rateLimit: { average, burst: opts.rateLimitBurst || average * 2, period: '1s' },
+    };
+    shared.push(`${name}-ratelimit@file`);
   }
 
-  // Health check — Traefik marks backend as down if it fails.
-  //
-  // The 443 service only. `healthCheckPath` is one path for the whole
-  // application, and an application publishing several ports is publishing
-  // several *services*: probing the web UI's health path against the S3 API
-  // would 404, Traefik would mark that backend down, and the port would go dark
-  // for a reason that has nothing to do with it.
-  if (middlewareOpts?.healthCheckPath) {
-    labels[`traefik.http.services.${safeName}.loadbalancer.healthcheck.path`] = middlewareOpts.healthCheckPath;
-    labels[`traefik.http.services.${safeName}.loadbalancer.healthcheck.interval`] = '10s';
-    labels[`traefik.http.services.${safeName}.loadbalancer.healthcheck.timeout`] = '5s';
+  // Extra ports serve independent machine APIs. Only 443 uses interactive OIDC
+  // and the application's health check. Every port keeps the WAF and rate limit.
+  const primary = [...shared];
+  if (usesGlobalOidc(globalOidcEnabled, opts)) {
+    const auth = usableTokenHeaders(opts?.tokenHeaders) ? appOidcMiddlewareName(name) : GLOBAL_OIDC_MIDDLEWARE;
+    primary.push(`${auth}@file`);
+  } else if (opts?.authType === 'oidc' && opts.authConfig) {
+    middlewares[`${name}-oidc`] = { plugin: { 'traefik-oidc-auth': oidcPlugin(name, opts.authConfig) } };
+    primary.push(`${name}-oidc@file`);
   }
 
-  // Per-app rate limiting (Traefik built-in rateLimit middleware)
-  if (middlewareOpts?.rateLimitAvg && middlewareOpts.rateLimitAvg > 0) {
-    const rlName = `${safeName}-ratelimit`;
-    labels[`traefik.http.middlewares.${rlName}.ratelimit.average`] = String(middlewareOpts.rateLimitAvg);
-    labels[`traefik.http.middlewares.${rlName}.ratelimit.burst`] = String(middlewareOpts.rateLimitBurst || middlewareOpts.rateLimitAvg * 2);
-    labels[`traefik.http.middlewares.${rlName}.ratelimit.period`] = '1s';
-    middlewares.push(`${rlName}@docker`);
+  const rule = `Host(\`${domain}\`)`;
+  for (const { key, entryPoint, ports } of routes) {
+    const id = key ? `${name}-${key}` : name;
+    routers[`${id}-secure`] = {
+      rule,
+      entryPoints: [entryPoint],
+      tls: { certResolver: 'letsencrypt' },
+      service: id,
+      middlewares: key ? shared : primary,
+    };
+    services[id] = {
+      loadBalancer: {
+        servers: ports.map((port) => ({ url: `http://127.0.0.1:${port}` })),
+        ...(!key && opts?.healthCheckPath && {
+          healthCheck: { path: opts.healthCheckPath, interval: '10s', timeout: '5s' },
+        }),
+      },
+    };
   }
-
-  // Everything above applies to every route. Everything from here — the OIDC
-  // middleware, global or per-application — applies to the 443 route alone.
-  //
-  // Not an oversight, and not a weaker chain for the extra ports. OIDC is an
-  // interactive browser redirect; the extra entryPoints carry machine traffic —
-  // an S3 endpoint, an admin API, a scrape target — and no such client can
-  // follow a redirect to an HTML login. Putting the flow in front of one does
-  // not protect it, it makes it unusable. Where 443 and 1443 serve different
-  // services, an unauthenticated route to the second is not a way around the
-  // first: it is a different endpoint, and protecting it is the application's
-  // job — an API key, signature auth, mTLS.
-  //
-  // The application page states which routes this covers, so an operator who
-  // switched authentication on can see what it reaches.
-  const sharedMiddlewares = [...middlewares];
-
-  // Global OIDC auth (if enabled and not overridden by per-app OIDC or explicitly disabled)
-  const hasPerAppOidc = middlewareOpts?.authType === 'oidc' && middlewareOpts.authConfig;
-
-  if (usesGlobalOidc(globalOidcEnabled, middlewareOpts)) {
-    // The per-application copy when this application asked for its tokens, the
-    // shared one otherwise. Both are defined by `renderGlobalOidcConfig`, which
-    // is handed the same list of applications this decision is made from.
-    const tokens = usableTokenHeaders(middlewareOpts?.tokenHeaders);
-    middlewares.push(
-      tokens ? `${appOidcMiddlewareName(safeName)}@file` : `${GLOBAL_OIDC_MIDDLEWARE}@file`,
-    );
+  const main = routers[`${name}-secure`];
+  if (enableWebSocket && main) {
+    // Upgrade headers are user-controlled. Always inherit the full auth chain.
+    routers[`${name}-secure-ws`] = {
+      ...main,
+      rule: `${rule} && Header(\`Connection\`, \`Upgrade\`) && Header(\`Upgrade\`, \`websocket\`)`,
+    };
   }
-
-  // Per-app OIDC auth (sevensolutions/traefik-oidc-auth plugin).
-  //
-  // Unlike the worker-global middleware this uses a *relative* CallbackUri, so
-  // the plugin intercepts /oidc/callback on the application's own host.  The
-  // shared auth.<base> host belongs to the global middleware and a different
-  // IdP client registration.
-  if (middlewareOpts?.authType === 'oidc' && middlewareOpts.authConfig) {
-    const oidcName = `${safeName}-oidc`;
-    const cfg = middlewareOpts.authConfig;
-    const p = `traefik.http.middlewares.${oidcName}.plugin.traefik-oidc-auth`;
-
-    labels[`${p}.LogLevel`] = 'INFO';
-    labels[`${p}.Secret`] = cfg.sessionEncryptionKey;
-    // Same rule as the worker-level middleware: the plugin appends the
-    // discovery path itself. Per-app config is an opaque JSON blob rather than
-    // a column, so this is the only place it can be corrected.
-    labels[`${p}.Provider.Url`] = normalizeIssuerUrl(cfg.providerURL) ?? cfg.providerURL;
-    labels[`${p}.Provider.ClientId`] = cfg.clientID;
-    labels[`${p}.Provider.ClientSecret`] = cfg.clientSecret;
-    labels[`${p}.Provider.UsePkce`] = 'true';
-    labels[`${p}.CallbackUri`] = cfg.callbackURL || OIDC_CALLBACK_PATH;
-    labels[`${p}.SessionCookie.Secure`] = 'true';
-    labels[`${p}.SessionCookie.HttpOnly`] = 'true';
-    labels[`${p}.SessionCookie.SameSite`] = 'lax';
-    labels[`${p}.SessionCookie.MaxAge`] = String(OIDC_COOKIE_MAX_AGE_SECONDS);
-
-    const scopes = cfg.scopes?.length ? cfg.scopes : ['openid', 'profile', 'email'];
-    scopes.forEach((scope, i) => {
-      labels[`${p}.Scopes[${i}]`] = scope;
-    });
-    if (!scopes.includes('offline_access')) {
-      labels[`${p}.Scopes[${scopes.length}]`] = 'offline_access';
-    }
-
-    // Claim assertions are only re-evaluated per request when asked; without
-    // this a session minted before a claim changed keeps its access.
-    labels[`${p}.Authorization.CheckOnEveryRequest`] = 'true';
-    if (cfg.allowedUsers?.length) {
-      labels[`${p}.Authorization.AssertClaims[0].Name`] = 'email';
-      cfg.allowedUsers.forEach((u, i) => {
-        labels[`${p}.Authorization.AssertClaims[0].AnyOf[${i}]`] = u;
-      });
-    }
-
-    // excludedURLs are path prefixes; the plugin takes a single Traefik-style rule.
-    //
-    // Each path goes inside a backtick-quoted matcher, so an unfiltered value
-    // could close it and append rule logic of its own: a path of
-    // `` /x`) || Method(`GET `` turned a path exclusion into "bypass
-    // authentication for every GET". Anything that is not a plain absolute path
-    // is dropped rather than escaped — there is no legitimate exclusion that
-    // needs these characters, and a silently rewritten rule is worse than a
-    // missing one.
-    if (cfg.excludedURLs?.length) {
-      const paths = cfg.excludedURLs.filter(isPlainPathPrefix);
-      if (paths.length !== cfg.excludedURLs.length) {
-        console.warn(
-          `[traefik] Dropped ${cfg.excludedURLs.length - paths.length} OIDC exclusion path(s) for ` +
-            `"${safeName}" that were not plain absolute paths.`,
-        );
-      }
-      if (paths.length) {
-        labels[`${p}.BypassAuthenticationRule`] = paths
-          .map((path) => `PathPrefix(\`${path}\`)`)
-          .join(' || ');
-      }
-    }
-
-    middlewares.push(`${oidcName}@docker`);
-  }
-
-  // Set the middleware chain on the routers: the full one on 443, the shared
-  // one — everything except authentication — on the rest.
-  const middlewareChain = middlewares.join(',');
-  const sharedChain = sharedMiddlewares.join(',');
-  for (const route of routes) {
-    const id = routeIdentifier(safeName, route.key);
-    labels[`traefik.http.routers.${id}-secure.middlewares`] = route.key ? sharedChain : middlewareChain;
-  }
-
-  // The 443 route only. A WebSocket router per port is speculative until
-  // something asks for one, and each is another place a middleware list can
-  // drift from the primary's — which is exactly what happened to this one.
-  if (enableWebSocket) {
-    labels[`traefik.http.routers.${safeName}-secure-ws.rule`] =
-      `Host(\`${domain}\`) && Header(\`Connection\`, \`Upgrade\`) && Header(\`Upgrade\`, \`websocket\`)`;
-    labels[`traefik.http.routers.${safeName}-secure-ws.entrypoints`] = 'websecure';
-    labels[`traefik.http.routers.${safeName}-secure-ws.tls`] = 'true';
-    labels[`traefik.http.routers.${safeName}-secure-ws.tls.certresolver`] = 'letsencrypt';
-    labels[`traefik.http.routers.${safeName}-secure-ws.service`] = safeName;
-    // The same chain as the main router, authentication included.
-    //
-    // This router used to drop every middleware whose name contained `-oidc` —
-    // both `global-oidc@file` and the per-app one — on the grounds that a
-    // WebSocket client cannot follow an OAuth redirect.  But Traefik picks a
-    // router by matching its rule, and this rule matches on two request headers
-    // that any HTTP client can send: `Connection: Upgrade` and
-    // `Upgrade: websocket` on an ordinary GET reached the application with no
-    // session at all, on any method.  Authentication that two headers turn off
-    // is not authentication.
-    //
-    // The redirect concern was real but is the plugin's to make: it answers an
-    // unauthenticated non-HTML request with 401 rather than a redirect, which is
-    // what a WebSocket client should see.  A browser opening a socket carries
-    // the session cookie the page's own login established, so real WebSocket
-    // traffic from a signed-in user still passes.
-    labels[`traefik.http.routers.${safeName}-secure-ws.middlewares`] = middlewareChain;
-  }
-
-  return labels;
+  return { http: { routers, services, middlewares } };
 }

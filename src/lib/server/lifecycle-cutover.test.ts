@@ -1,3 +1,4 @@
+import { acknowledgeRoutes } from '../../../test/routing';
 import { afterAll, beforeEach, describe, expect, test } from 'bun:test';
 import { db, sqlite } from '#lib/db/index.ts';
 import { applicationOperations, applications, containers, deployments, workers } from '#lib/db/schema.ts';
@@ -6,7 +7,6 @@ import { commitGenerationCutover, revertGenerationCutover, revertRetainedGenerat
 import { executeApplicationDeploy, executeFastRollback, replicasOfRetainedGeneration, sweepExpiredGenerations, sweepInterruptedGenerations } from './deploy';
 import { withLock, workerDeployLock } from './locks';
 import { recoverInterruptedDeploymentHistory } from './recover';
-import { expectedRoutingHash } from './routing-convergence';
 import { rollbackToDeployment } from './rollback';
 import { routeGroupsForWorker } from './traefik-config';
 import { applicationTask, deploymentForTask, getTask, latestTask, launchTask, OperationBusy, recoverApplicationOperations } from './application-operations';
@@ -30,7 +30,7 @@ const server = Bun.serve({ port: 0, async fetch(request) {
     const helper = body.Labels?.['rudder.role'] === 'volume-helper';
     return Response.json({ Id: helper ? 'intent-helper' : 'bare-created-runtime', Warnings: [] });
   }
-  if (path === '/containers/bare-created-runtime/json') return Response.json({ Id: 'bare-created-runtime' });
+  if (path === '/containers/bare-created-runtime/json') return Response.json({ Id: 'bare-created-runtime', State: { Running: true, Health: { Status: 'healthy' } } });
   if (path === '/containers/intent-helper/wait') return Response.json({ StatusCode: 0 });
   if (path.endsWith('/logs')) return new Response('');
   if (path.endsWith('/start')) {
@@ -56,7 +56,7 @@ beforeEach(() => {
   db.delete(workers).where(eq(workers.id, workerId)).run();
   const now = new Date();
   db.insert(workers).values({ id: workerId, name: 'lifecycle', hostname: 'lifecycle.example.com', sshUser: 'root',
-    podmanApiUrl: server.url.toString(), routingMode: 'labels', configAppliedHash: 'old-ack',
+    podmanApiUrl: server.url.toString(), configAppliedHash: 'old-ack',
     createdAt: now }).run();
   db.insert(applications).values({ id: appId, workerId, name: 'lifecycle', type: 'compose',
     manifest: 'services:\n  web:\n    image: nginx:1.27', retainPreviousMinutes: 1, createdAt: now, updatedAt: now }).run();
@@ -133,6 +133,7 @@ describe('atomic lifecycle role transitions', () => {
       const historical = { manifest: 'services:\n  web:\n    image: nginx:1.25', environment: 'VERSION=old', volumes: null };
       db.update(deployments).set({ ...historical, status: 'succeeded' }).where(eq(deployments.id, deployId)).run();
       db.delete(containers).where(eq(containers.applicationId, appId)).run();
+      await acknowledgeRoutes(workerId);
       refuseStart = !starts;
       const result = await rollbackToDeployment(app, deployId, null);
       if (starts) expect(result).toMatchObject({ success: true, message: 'Rolled back to version 2' });
@@ -244,12 +245,13 @@ describe('cleanup serialization and eligibility', () => {
   test('retention uses demotion clock even when observed status was refreshed', async () => {
     db.update(containers).set({ state: 'draining', retainedAt: new Date(Date.now() - 120_000), updatedAt: new Date() })
       .where(eq(containers.id, oldId)).run();
+    await acknowledgeRoutes(workerId);
     expect((await sweepExpiredGenerations()).removedContainerIds).toContain('old-runtime');
     expect(removed.some((path) => path.includes('old-runtime'))).toBe(true);
-  });
+  }, 40_000);
 
   test('unacknowledged HTTP routing blocks draining and abandoned candidate deletion', async () => {
-    db.update(workers).set({ routingMode: 'http', configAppliedHash: null }).where(eq(workers.id, workerId)).run();
+    db.update(workers).set({ configAppliedHash: null }).where(eq(workers.id, workerId)).run();
     db.update(containers).set({ state: 'draining', retainedAt: new Date(Date.now() - 120_000) })
       .where(eq(containers.id, oldId)).run();
     db.update(deployments).set({ status: 'failed' }).where(eq(deployments.id, deployId)).run();
@@ -261,7 +263,6 @@ describe('cleanup serialization and eligibility', () => {
   });
 
   test('an expired rollback target is rejected before contacting the worker', async () => {
-    db.update(workers).set({ routingMode: 'http' }).where(eq(workers.id, workerId)).run();
     db.update(containers).set({ state: 'draining', deploymentId: deployId, retainedAt: new Date(Date.now() - 120_000) })
       .where(eq(containers.id, oldId)).run();
     const result = await executeFastRollback(appId, deployId);
@@ -272,8 +273,23 @@ describe('cleanup serialization and eligibility', () => {
   });
 });
 
-describe('legacy redeploy removal', () => {
+test('a worker that has never fetched routes cannot replace a fixed-port app', async () => {
+  db.update(applications).set({ type: 'single', manifest: JSON.stringify({
+    image: 'nginx', ports: [{ containerPort: '80', hostPort: '21000', protocol: 'tcp' }],
+  }) }).where(eq(applications.id, appId)).run();
+  expect(await executeApplicationDeploy(appId)).toMatchObject({
+    success: false, statusCode: 409, message: expect.stringContaining('never fetched'),
+  });
+  expect(removed).toEqual([]);
+  expect(started).toEqual([]);
+});
+
+describe('fixed host port redeploy removal', () => {
   test('a previous container that cannot be removed keeps its row and nothing new is created', async () => {
+    db.update(applications).set({ type: 'single', manifest: JSON.stringify({
+      image: 'nginx', ports: [{ containerPort: '80', hostPort: '21000', protocol: 'tcp' }],
+    }) }).where(eq(applications.id, appId)).run();
+    await acknowledgeRoutes(workerId);
     refuseRemove = true;
     await expect(executeApplicationDeploy(appId)).rejects.toThrow('Could not remove previous container old');
     expect(row(oldId)).toBeDefined();
@@ -314,6 +330,7 @@ describe('scale persistence', () => {
   test('a scale whose deploy fails leaves the stored replica count unchanged', async () => {
     const manifest = '{"image":"nginx:1.27"}';
     db.update(applications).set({ type: 'single', manifest, replicas: 1 }).where(eq(applications.id, appId)).run();
+    await acknowledgeRoutes(workerId);
     refuseStart = true;
     await expect(executeApplicationDeploy(appId, null, { replicas: 3 })).rejects.toThrow('injected start failure');
     expect(db.select().from(applications).where(eq(applications.id, appId)).get())
@@ -322,25 +339,18 @@ describe('scale persistence', () => {
 });
 
 describe('remote creation compensation', () => {
-  for (const routingMode of ['labels', 'http'] as const) {
-    test(`failed container insert compensates a bare remote create in ${routingMode} mode`, async () => {
-      db.delete(containers).where(eq(containers.applicationId, appId)).run();
-      db.update(workers).set({ routingMode, configFetchedAt: new Date() }).where(eq(workers.id, workerId)).run();
-      // A worker that fetches but has not acknowledged the current routing is
-      // refused before anything is created; this test is about what happens
-      // after creation, so the worker has to be a converged one.
-      db.update(workers).set({ configAppliedHash: await expectedRoutingHash(workerId) })
-        .where(eq(workers.id, workerId)).run();
-      sqlite.run(`CREATE TRIGGER lifecycle_abort_container_insert BEFORE INSERT ON containers
-        WHEN NEW.application_id = '${appId}'
-        BEGIN SELECT RAISE(ABORT, 'injected container insert failure'); END`);
-      await expect(executeApplicationDeploy(appId)).rejects.toThrow('injected container insert failure');
-      expect(removed.some((path) => path.includes('bare-created-runtime'))).toBe(true);
-      expect(started).toEqual([]);
-      expect(db.select().from(containers).where(eq(containers.applicationId, appId)).all()).toEqual([]);
-      const history = db.select().from(deployments).where(eq(deployments.applicationId, appId))
-        .orderBy(desc(deployments.version)).get()!;
-      expect(history.status).toBe('failed');
-    });
-  }
+  test(`failed container insert compensates a bare remote create`, async () => {
+    db.delete(containers).where(eq(containers.applicationId, appId)).run();
+    await acknowledgeRoutes(workerId);
+    sqlite.run(`CREATE TRIGGER lifecycle_abort_container_insert BEFORE INSERT ON containers
+      WHEN NEW.application_id = '${appId}'
+      BEGIN SELECT RAISE(ABORT, 'injected container insert failure'); END`);
+    await expect(executeApplicationDeploy(appId)).rejects.toThrow('injected container insert failure');
+    expect(removed.some((path) => path.includes('bare-created-runtime'))).toBe(true);
+    expect(started).toEqual([]);
+    expect(db.select().from(containers).where(eq(containers.applicationId, appId)).all()).toEqual([]);
+    const history = db.select().from(deployments).where(eq(deployments.applicationId, appId))
+      .orderBy(desc(deployments.version)).get()!;
+    expect(history.status).toBe('failed');
+  });
 });

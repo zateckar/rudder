@@ -30,7 +30,7 @@ import { reconcileAllWorkers, toObserved, type ObservedContainer, type ObservedS
 import { workerMutationEpoch, workerSnapshotIsCurrent } from './locks';
 import { numericSetting } from './settings';
 import { mapWithConcurrency } from './concurrency';
-import type { PodmanClient } from './podman';
+import { PodmanApiError, type LibpodStats, type PodmanClient } from './podman';
 
 const DEFAULT_INTERVAL_SECONDS = 60;    // 1 minute
 const DEFAULT_RETENTION_DAYS = 30;
@@ -67,7 +67,7 @@ async function getRetentionDays(): Promise<number> {
 // ── One worker, one pass ─────────────────────────────────────────────────────
 
 type Worker = typeof workers.$inferSelect;
-type ContainerRow = typeof containers.$inferSelect;
+type ContainerRow = Pick<typeof containers.$inferSelect, 'id' | 'name' | 'status' | 'containerId'>;
 
 /** A container metric row, ready to insert. */
 type MetricValues = typeof containerMetrics.$inferInsert;
@@ -181,14 +181,18 @@ export async function sweepWorker(worker: Worker, rows: readonly ContainerRow[],
     }
 
     const collectedAt = new Date();
+    const batch = await runningStats(client, sweep, running);
     const stats = await mapWithConcurrency(
       running,
       STATS_CONCURRENCY,
       async (row): Promise<MetricValues | null> => {
         try {
-          sweep.podmanCalls += 1;
-          const raw = await client.getContainerStats(row.containerId);
-          return { ...parseStats(raw), id: crypto.randomUUID(), containerId: row.id, collectedAt };
+          let sample = batch.get(row.containerId);
+          if (!sample) {
+            sweep.podmanCalls += 1;
+            sample = parseStats(await client.getContainerStats(row.containerId), row.containerId);
+          }
+          return { ...sample, id: crypto.randomUUID(), containerId: row.id, collectedAt };
         } catch (e) {
           console.error(`[metrics] Failed to collect stats for container ${row.name}:`, (e as any).message || e);
           return null;
@@ -196,6 +200,7 @@ export async function sweepWorker(worker: Worker, rows: readonly ContainerRow[],
       },
     );
     sweep.containerMetrics = stats.filter((s): s is MetricValues => s !== null);
+    if (!workerSnapshotIsCurrent(worker.id, epoch)) previousCpu.delete(client);
 
     return sweep;
   } finally {
@@ -203,77 +208,114 @@ export async function sweepWorker(worker: Worker, rows: readonly ContainerRow[],
   }
 }
 
-/**
- * Normalise a stats response into the columns `container_metrics` stores.
- *
- * Podman answers in one of two shapes depending on which API surface handled
- * the call — its own `Stats` array, or Docker's nested counters. Both are
- * handled here rather than at the call site so the sweep stays readable.
- */
-function parseStats(raw: any): Omit<MetricValues, 'id' | 'containerId' | 'collectedAt'> {
-  let cpuPercent = 0;
-  let memUsage = 0;
-  let memLimit = 0;
-  let memPercent = 0;
-  let rxBytes = 0;
-  let txBytes = 0;
-  let blockRead = 0;
-  let blockWrite = 0;
+type Sample = Omit<MetricValues, 'id' | 'containerId' | 'collectedAt'>;
+type Cpu = Pick<LibpodStats, 'CPUNano' | 'SystemNano'>;
 
-  if (raw && typeof raw === 'object') {
-    if (Array.isArray(raw.Stats) && raw.Stats.length > 0) {
-      // Libpod format
-      const stat = raw.Stats[0];
-      cpuPercent = stat.CPU ?? stat.CPUPerc ?? 0;
-      memUsage = stat.MemUsage ?? 0;
-      memLimit = stat.MemLimit ?? 0;
-      memPercent = stat.MemPerc ?? (memLimit > 0 ? (memUsage / memLimit) * 100 : 0);
-      rxBytes = stat.NetInput ?? 0;
-      txBytes = stat.NetOutput ?? 0;
-      blockRead = stat.BlockInput ?? 0;
-      blockWrite = stat.BlockOutput ?? 0;
-    } else {
-      // Docker format
-      const cpuUsage = raw.cpu_stats?.cpu_usage?.total_usage ?? 0;
-      const preCpuUsage = raw.precpu_stats?.cpu_usage?.total_usage ?? 0;
-      const systemCpu = raw.cpu_stats?.system_cpu_usage ?? 0;
-      const preSystemCpu = raw.precpu_stats?.system_cpu_usage ?? 0;
+// REST clients are pooled per worker until eviction or credential rotation.
+// Replace, never accumulate, the previous sweep's managed container counters.
+const previousCpu = new WeakMap<PodmanClient, Map<string, Cpu>>();
+const retryBatchAt = new WeakMap<PodmanClient, number>();
 
-      const cpuDelta = cpuUsage - preCpuUsage;
-      const systemDelta = systemCpu - preSystemCpu;
-      const numCpus = raw.cpu_stats?.online_cpus ?? raw.cpu_stats?.cpu_usage?.percpu_usage?.length ?? 1;
+async function runningStats(client: PodmanClient, sweep: WorkerSweep, rows: ContainerRow[]) {
+  const samples = new Map<string, Sample>();
+  const previous = previousCpu.get(client);
+  previousCpu.delete(client);
+  if (rows.length < 2 || Date.now() < (retryBatchAt.get(client) ?? 0)) return samples;
 
-      cpuPercent = systemDelta > 0 && cpuDelta > 0 ? (cpuDelta / systemDelta) * numCpus * 100 : 0;
-
-      memUsage = raw.memory_stats?.usage ?? 0;
-      memLimit = raw.memory_stats?.limit ?? 0;
-      memPercent = memLimit > 0 ? (memUsage / memLimit) * 100 : 0;
-
-      if (raw.networks) {
-        for (const iface of Object.values(raw.networks as Record<string, any>)) {
-          rxBytes += (iface as any).rx_bytes ?? 0;
-          txBytes += (iface as any).tx_bytes ?? 0;
-        }
-      }
-
-      if (raw.blkio_stats?.io_service_bytes_recursive) {
-        for (const entry of raw.blkio_stats.io_service_bytes_recursive) {
-          if (entry.op === 'Read' || entry.op === 'read') blockRead += entry.value;
-          if (entry.op === 'Write' || entry.op === 'write') blockWrite += entry.value;
-        }
-      }
+  sweep.podmanCalls++;
+  let stats: LibpodStats[];
+  try {
+    stats = await client.getRunningStats();
+  } catch (error) {
+    // Older workers and Docker-compatible proxies can lack this endpoint.
+    if (PodmanApiError.hasStatus(error, 404) || PodmanApiError.hasStatus(error, 405)) {
+      retryBatchAt.set(client, Date.now() + 10 * 60_000);
     }
+    return samples;
   }
 
+  const byId = new Map<string, LibpodStats | null>();
+  for (const stat of stats) {
+    const id = stat?.ContainerID;
+    if (id) byId.set(id, byId.has(id) ? null : stat);
+  }
+  const counters = new Map<string, Cpu>();
+  for (const { containerId } of rows) {
+    const stat = byId.get(containerId);
+    if (!stat) continue;
+    const sample = nativeStats(stat, previous?.get(containerId));
+    if (!sample) continue;
+    samples.set(containerId, sample);
+    counters.set(containerId, { CPUNano: stat.CPUNano, SystemNano: stat.SystemNano });
+  }
+  previousCpu.set(client, counters);
+  return samples;
+}
+
+const counter = (n: unknown): n is number => typeof n === 'number' && Number.isFinite(n) && n >= 0;
+const percent = (n: number) => Math.round(n * 100) / 100;
+
+function nativeStats(stat: LibpodStats, previous?: Cpu): Sample | null {
+  const { CPU, CPUNano, SystemNano, MemUsage, MemLimit, BlockInput, BlockOutput } = stat;
+  if (![CPU, CPUNano, SystemNano, MemUsage, MemLimit, BlockInput, BlockOutput].every(counter)
+    || !SystemNano || !MemLimit) return null;
+
+  // Libpod's first CPU reading averages since start. Subsequent samples should
+  // reflect this interval. Both counters use ns, with 100% per busy core.
+  const cpu = previous && SystemNano > previous.SystemNano && CPUNano >= previous.CPUNano
+    ? 100 * (CPUNano - previous.CPUNano) / (SystemNano - previous.SystemNano)
+    : CPU;
+
+  let rx = 0, tx = 0;
+  if (stat.Network === undefined) {
+    if (!counter(stat.NetInput) || !counter(stat.NetOutput)) return null;
+    rx = stat.NetInput;
+    tx = stat.NetOutput;
+  } else if (stat.Network !== null) {
+    if (typeof stat.Network !== 'object' || Array.isArray(stat.Network)) return null;
+    for (const iface of Object.values(stat.Network)) {
+      if (!counter(iface?.RxBytes) || !counter(iface?.TxBytes)) return null;
+      rx += iface.RxBytes;
+      tx += iface.TxBytes;
+    }
+  }
   return {
-    cpuPercent: Math.round(cpuPercent * 100) / 100,
-    memUsageBytes: memUsage,
-    memLimitBytes: memLimit,
-    memPercent: Math.round(memPercent * 100) / 100,
-    netRxBytes: rxBytes,
-    netTxBytes: txBytes,
-    blockReadBytes: blockRead,
-    blockWriteBytes: blockWrite,
+    cpuPercent: percent(cpu), memUsageBytes: MemUsage, memLimitBytes: MemLimit,
+    memPercent: percent(100 * MemUsage / MemLimit), netRxBytes: rx, netTxBytes: tx,
+    blockReadBytes: BlockInput, blockWriteBytes: BlockOutput,
+  };
+}
+
+/** Compatibility endpoint. Never turn an error body into a row of zeroes. */
+function parseStats(raw: any, id: string): Sample {
+  if (Array.isArray(raw?.Stats)) {
+    const stat = raw.Stats[0];
+    const sample = raw.Stats.length === 1 && stat?.ContainerID === id && nativeStats(stat);
+    if (!sample) throw new Error('Invalid Libpod stats');
+    return sample;
+  }
+  if (!counter(raw?.cpu_stats?.cpu_usage?.total_usage) || !counter(raw.cpu_stats.system_cpu_usage)
+    || !counter(raw.memory_stats?.usage) || !counter(raw.memory_stats.limit) || (raw.id && raw.id !== id)) {
+    throw new Error('Invalid Docker stats');
+  }
+  const cpuDelta = raw.cpu_stats.cpu_usage.total_usage - (raw.precpu_stats?.cpu_usage?.total_usage ?? 0);
+  const systemDelta = raw.cpu_stats.system_cpu_usage - (raw.precpu_stats?.system_cpu_usage ?? 0);
+  const numCpus = raw.cpu_stats.online_cpus ?? raw.cpu_stats.cpu_usage.percpu_usage?.length ?? 1;
+  const cpu = systemDelta > 0 && cpuDelta > 0 ? (cpuDelta / systemDelta) * numCpus * 100 : 0;
+  const { usage, limit } = raw.memory_stats;
+  let rx = 0, tx = 0, read = 0, write = 0;
+  for (const iface of Object.values(raw.networks ?? {}) as any[]) {
+    rx += iface.rx_bytes ?? 0;
+    tx += iface.tx_bytes ?? 0;
+  }
+  for (const entry of raw.blkio_stats?.io_service_bytes_recursive ?? []) {
+    if (entry.op === 'Read' || entry.op === 'read') read += entry.value;
+    if (entry.op === 'Write' || entry.op === 'write') write += entry.value;
+  }
+  return {
+    cpuPercent: percent(cpu), memUsageBytes: usage, memLimitBytes: limit,
+    memPercent: limit > 0 ? percent(100 * usage / limit) : 0, netRxBytes: rx, netTxBytes: tx,
+    blockReadBytes: read, blockWriteBytes: write,
   };
 }
 
@@ -416,10 +458,7 @@ export async function persistSweep(sweep: WorkerSweep, now: Date): Promise<void>
         updatesSecurity = httpStats.updatesSecurity ?? null;
         rebootRequired = httpStats.rebootRequired ?? null;
 
-        // Current state, not a time series: what matters is whether this worker
-        // is fetching right now and why not. Written only when the worker
-        // actually reported it, so a labels-mode worker keeps nulls rather than
-        // having a stale http-mode verdict blanked or preserved by accident.
+        // Only update fetch diagnostics when the worker reports an attempt.
         if (httpStats.routingFetchCode != null) {
           await db
             .update(workers)
@@ -492,7 +531,10 @@ async function collectFleet(): Promise<Map<string, ObservedSnapshot>> {
   // Every tracked container in one query, grouped in memory — this used to be a
   // join re-read per worker.
   const epochs = new Map(allWorkers.map((worker) => [worker.id, workerMutationEpoch(worker.id)]));
-  const allRows = db.select().from(containers).all();
+  const allRows = db.select({
+    workerId: containers.workerId, id: containers.id, name: containers.name,
+    status: containers.status, containerId: containers.containerId,
+  }).from(containers).all();
   const rowsByWorker = new Map<string, ContainerRow[]>();
   for (const row of allRows) {
     if (!row.workerId) continue;

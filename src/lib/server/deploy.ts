@@ -9,22 +9,11 @@ import type { ContainerInspect } from '#lib/server/podman.ts';
 import type { ReportOperationProgress } from '#lib/application-operations.ts';
 import {
   ManifestError,
-  routeKey,
   type DeploymentPlan,
   type PlannedFile,
-  type PlannedRoute,
 } from '#lib/server/deploy/plan.ts';
 import { desiredState, type DesiredApp } from '#lib/server/reconcile.ts';
-import {
-  generateTraefikLabelsForApp,
-  usableTokenHeaders,
-  usesGlobalOidc,
-  type AppMiddlewareOptions,
-} from '#lib/server/provisioning/index.ts';
-// Shared with the config generator so `labels` and `http` mode workers apply
-// exactly the same rate limit, auth mode and health check.
 import { buildMiddlewareOpts } from '#lib/server/traefik-config.ts';
-import { CONTROL_PLANE_ROUTING_REQUIRED } from '#lib/network-access.ts';
 import { InvalidAppOidcConfig } from '#lib/server/oidc.ts';
 import { decrypt } from '#lib/server/encryption.ts';
 import { ensureAppNetwork, teardownAppNetwork } from '#lib/server/networks.ts';
@@ -54,8 +43,6 @@ import { pickFreePort } from '#lib/server/ports.ts';
 import { claimDeploymentDomains, DomainReservationError, withApplicationDeploymentDomains } from '#lib/server/domains.ts';
 import { checkDeployQuota, plannedResources, TeamQuotaBusyError, withTeamDeployQuota } from './quota';
 import { imageUpdateConfigurationIsCurrent, imageUpdateIsDue, resolveApplicationImageUpdate } from './image-updates';
-// Traefik needs the OIDC client secret in the container's labels; Rudder's own
-// database does not, and used to keep a plaintext copy of it there.
 import { redactSecretLabels } from '#lib/server/redaction.ts';
 import {
   CUTOVER_CONVERGENCE_TIMEOUT_MS,
@@ -68,7 +55,6 @@ import {
   nextGeneration,
   retentionExpired,
   retentionMs,
-  supportsBlueGreen,
 } from '#lib/server/generations.ts';
 
 /**
@@ -178,52 +164,6 @@ async function deliverFiles(
   }
 }
 
-// ── Routing ──────────────────────────────────────────────────────────────────
-
-/**
- * Traefik labels for a container's route.
- *
- * Only stamped on `labels`-mode workers. In `http` mode the routing config is
- * served from the control plane, generated from the domain/router/port columns
- * written alongside the container, and doing both would give Traefik two
- * routers with the same `Host()` rule.
- */
-function routingLabels(
-  routes: readonly PlannedRoute[],
-  middlewareOpts: AppMiddlewareOptions | undefined,
-  globalOidcEnabled: boolean,
-): Record<string, string> {
-  const primary = routes[0];
-  if (!primary) return {};
-
-  if (!primary.definesRouter) {
-    // A replica. It advertises its own address under each shared service name so
-    // Traefik load-balances across the set, and defines nothing else. One entry
-    // per route: a replica of an application publishing two ports has to join
-    // both services, or the second port load-balances across one container while
-    // the first balances across all of them.
-    const labels: Record<string, string> = { 'traefik.enable': 'true' };
-    for (const route of routes) {
-      labels[`traefik.http.services.${route.routerName}.loadbalancer.server.url`] =
-        `http://127.0.0.1:${route.hostPort}`;
-    }
-    return labels;
-  }
-
-  return generateTraefikLabelsForApp(
-    primary.routerName,
-    primary.domain,
-    routes.map((route, index) => ({
-      key: routeKey(index),
-      entryPoint: route.entryPoint,
-      hostPort: route.hostPort,
-    })),
-    true, // WebSocket, for terminals
-    middlewareOpts,
-    globalOidcEnabled,
-  );
-}
-
 // ── Volumes ──────────────────────────────────────────────────────────────────
 
 /**
@@ -265,7 +205,7 @@ async function resolveVolumeRegistry(
  * Host ports already bound by containers on this worker.
  *
  * `excludeApplicationId` releases the ports held by the application being
- * redeployed, and is only correct on the legacy path, where those containers
+ * redeployed, and is only correct on the fixed-port path, where those containers
  * are torn down earlier in the same deploy. A blue/green deploy must pass
  * nothing: the previous generation is still running on its ports, and reusing
  * one would collide the moment the new container tried to bind it.
@@ -489,7 +429,6 @@ async function discardGeneration(
 
 /** A response timestamp is telemetry; only the installed content hash admits cleanup. */
 async function routingReadyForCleanup(worker: typeof workers.$inferSelect): Promise<boolean> {
-  if (worker.routingMode !== 'http') return true;
   const hash = await expectedRoutingHash(worker.id);
   const current = db.select({ hash: workers.configAppliedHash }).from(workers)
     .where(eq(workers.id, worker.id)).get();
@@ -615,10 +554,8 @@ async function sweepExpiredWithinLock(worker: typeof workers.$inferSelect): Prom
   const eligible = candidates.filter(({ app, container }) =>
     retentionExpired(app, container.retainedAt ?? container.updatedAt, now)).map((r) => r.container);
   if (!eligible.length || !(await routingReadyForCleanup(worker))) return [];
-  if (worker.routingMode === 'http') {
-    await sleep(DRAIN_GRACE_MS);
-    if (!(await routingReadyForCleanup(worker))) return [];
-  }
+  await sleep(DRAIN_GRACE_MS);
+  if (!(await routingReadyForCleanup(worker))) return [];
   const client = getRestPodmanClient(worker);
   try { return await reapContainers(client, eligible); } finally { client.destroy(); }
 }
@@ -688,10 +625,8 @@ export async function sweepInterruptedGenerations(): Promise<{ reaped: number; r
           .filter((r) => r.status == null || ['succeeded', 'failed', 'rolled_back'].includes(r.status))
           .map((r) => r.container);
         if (!eligible.length || !(await routingReadyForCleanup(worker))) return [];
-        if (worker.routingMode === 'http') {
-          await sleep(DRAIN_GRACE_MS);
-          if (!(await routingReadyForCleanup(worker))) return [];
-        }
+        await sleep(DRAIN_GRACE_MS);
+        if (!(await routingReadyForCleanup(worker))) return [];
         const client = getRestPodmanClient(worker);
         try { return await reapContainers(client, eligible); } finally { client.destroy(); }
       });
@@ -900,12 +835,7 @@ async function deployApplication(
 
   const worker = await db.select().from(workers).where(eq(workers.id, app.workerId)).get();
   if (!worker) return { success: false, message: 'Worker not found', statusCode: 404 };
-  if (worker.routingMode !== 'http' && (app.adminNetworkPolicy || app.teamNetworkPolicy)) {
-    return { success: false, message: CONTROL_PLANE_ROUTING_REQUIRED, statusCode: 409 };
-  }
-
-  let middlewareOpts;
-  try { middlewareOpts = buildMiddlewareOpts(app); }
+  try { buildMiddlewareOpts(app); }
   catch (error) {
     if (error instanceof InvalidAppOidcConfig) return { success: false, message: error.message, statusCode: 400 };
     throw error;
@@ -937,92 +867,13 @@ async function deployApplication(
     pinnedDigests = update.pinnedDigests;
   }
 
-  const globalOidcConfigured = !!(
-    worker.oidcEnabled && worker.oidcProviderUrl && worker.oidcClientId &&
-    worker.oidcClientSecret && worker.baseDomain
-  );
-
-  // In http routing mode the worker fetches the OIDC middleware together with
-  // the routers that reference it, so the two can never be out of step and the
-  // manual push is gone.
-  const httpRouting = worker.routingMode === 'http';
-
-  // Attaching global-oidc@file to a router whose worker has no such middleware
-  // makes Traefik drop the router outright — the app 404s instead of asking for
-  // a login.  Deploying without it would be worse: the app would silently come
-  // back unauthenticated.  Refuse instead, and say what to do.
-  if (!httpRouting && globalOidcConfigured && !worker.oidcAppliedAt) {
-    return {
-      success: false,
-      message:
-        `Global OIDC is enabled on worker "${worker.name}" but has not been pushed to its Traefik yet. ` +
-        `Open the worker's Settings tab and click "Apply to Traefik", then deploy again. ` +
-        `Deploying now would either take the application offline or publish it without authentication.`,
-      statusCode: 409,
-    };
-  }
-
-  const globalOidcEnabled = globalOidcConfigured;
-
-  // The per-application OIDC middleware that carries this application's tokens
-  // lives in the same pushed file, and is generated from the application row as
-  // it stood when the push happened. An edit since then means the file cannot
-  // contain it, the router would name a middleware Traefik does not have, and
-  // the application 404s — the same failure the check above exists to prevent,
-  // reached by editing rather than by never pushing.
-  //
-  // `http`-mode workers cannot get here: they fetch the middleware and the
-  // router together, so there is no window in which one exists without the other.
-  if (
-    !httpRouting &&
-    globalOidcConfigured &&
-    usesGlobalOidc(globalOidcEnabled, middlewareOpts) &&
-    usableTokenHeaders({
-      idTokenHeader: app.oidcIdTokenHeader,
-      accessTokenHeader: app.oidcAccessTokenHeader,
-    }) &&
-    (!worker.oidcAppliedAt || worker.oidcAppliedAt < app.updatedAt)
-  ) {
-    return {
-      success: false,
-      message:
-        `"${app.name}" forwards its OIDC tokens, and the middleware that does it has not been pushed to ` +
-        `worker "${worker.name}" since the setting last changed. Open the worker's Settings tab and click ` +
-        `"Apply to Traefik", then deploy again. Deploying now would take the application offline.`,
-      statusCode: 409,
-    };
-  }
-
   if (!app.manifest) {
     return { success: false, message: 'No manifest found', statusCode: 400 };
   }
 
-  // Blue/green needs somewhere to express "this generation serves traffic and
-  // that one does not" without recreating containers, which is exactly what
-  // control-plane routing provides — so it turns on with the same per-worker
-  // switch. A labels-mode worker keeps the destroy-then-create path.
-  //
-  // Applications that bind fixed host ports are excluded regardless of routing
-  // mode — two generations cannot both hold the same port. Only a
-  // single-container application can ask for one; compose and Kubernetes
-  // manifests both have their host ports allocated.
-  const blueGreen = supportsBlueGreen(worker) && !declaresFixedHostPorts(app);
-
-  // A blue/green deploy onto a worker that has never taken a configuration from
-  // us cannot do anything except waste resources.
-  //
-  // In http routing mode containers are created without `traefik.*` labels —
-  // routing comes from the fetched document — so a generation the worker never
-  // learns about is not reachable by anything. The cutover then fails to
-  // converge, the previous generation is put back into service, and the new one
-  // is left running and unroutable. Repeat that per deploy and the generations
-  // accumulate without bound: seen in production at g3 with every one of them
-  // dead weight holding ports, memory and disk.
-  //
-  // Refusing costs nothing — the deploy could not have worked — and it says
-  // which of the two very different problems this is, because a worker that has
-  // never fetched is usually not a Rudder fault at all.
-  if (blueGreen && !worker.configFetchedAt) {
+  // Fixed host ports cannot be bound by two generations at once.
+  const blueGreen = !declaresFixedHostPorts(app);
+  if (!worker.configFetchedAt) {
     const seen = worker.configFetchStatus;
     const detail = worker.configFetchDetail;
     const because =
@@ -1040,8 +891,7 @@ async function deployApplication(
       message:
         `Worker "${worker.name}" has never fetched its routing configuration, so a deploy would create ` +
         `containers that nothing can route to and leave the current ones serving. ${because} ` +
-        `Fix the worker's routing fetch first — its Settings tab shows the last attempt — or switch it back ` +
-        `to container labels to deploy in the meantime.`,
+        `Check the last routing fetch in the worker's Settings tab and fix it before deploying.`,
       statusCode: 409,
     };
   }
@@ -1060,7 +910,7 @@ async function deployApplication(
   // routing change that landed in the last poll interval. 503 rather than 409,
   // because 409 means "busy, retry" to the automatic image checker, which then
   // retries silently — exactly how the pile-up went unnoticed.
-  if (blueGreen && !(await waitForRoutingAcknowledgement(worker.id, await expectedRoutingHash(worker.id)))) {
+  if (!(await waitForRoutingAcknowledgement(worker.id, await expectedRoutingHash(worker.id)))) {
     return {
       success: false,
       message:
@@ -1072,7 +922,7 @@ async function deployApplication(
     };
   }
 
-  // Containers already deployed for this application. On the legacy path they
+  // Containers already deployed for this application. On the fixed-port path they
   // are removed before anything new is created; on the blue/green path they go
   // on serving until the new generation is verified.
   const existingContainers = await db
@@ -1108,7 +958,7 @@ async function deployApplication(
   // so a manifest Rudder will not deploy costs the application nothing.
   //
   // Ports already held on this worker are excluded from allocation. The
-  // application's own are released only on the legacy path, where its
+  // application's own are released only on the fixed-port path, where its
   // containers are removed later in this same deploy; a blue/green deploy
   // leaves the previous generation running on them.
   const takenPorts = await reservedPortsForWorker(worker.id, blueGreen ? undefined : app.id);
@@ -1135,7 +985,7 @@ async function deployApplication(
       },
     });
     // Validate and collect normalized sources before teardown. Policy is applied
-    // again per container during creation, but by then the legacy path has
+    // again per container during creation, but by then the fixed-port path has
     // already removed the previous generation — so a denied host path would
     // take the application down before saying why.
     for (const { planned } of desired.containers) {
@@ -1317,10 +1167,7 @@ async function deployApplication(
           ...planned.env,
         ];
 
-        const labels = { ...planned.labels };
-        if (planned.routes.length > 0 && !httpRouting) {
-          Object.assign(labels, routingLabels(planned.routes, middlewareOpts, globalOidcEnabled));
-        }
+        const labels = planned.labels;
 
         const containerName = nameFor(planned.name);
         const files: PlannedFile[] = [
@@ -1715,9 +1562,6 @@ export async function executeFastRollback(
 
   const worker = await db.select().from(workers).where(eq(workers.id, app.workerId)).get();
   if (!worker) return { success: false, message: 'Worker not found', statusCode: 404 };
-  if (!supportsBlueGreen(worker)) {
-    return { success: false, message: 'Worker does not use control-plane routing', statusCode: 409 };
-  }
 
   try {
     return await withLock(

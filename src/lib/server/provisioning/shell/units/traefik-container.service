@@ -1,15 +1,13 @@
 [Unit]
 Description=Traefik reverse proxy (Podman container)
-After=network-online.target podman-api-socket.service podman-api-tcp.service
+After=network-online.target podman-api-tcp.service
 Wants=network-online.target
-Requires=podman-api-socket.service
 
 [Service]
 Type=simple
 ExecStartPre=-/usr/bin/podman stop traefik
 ExecStartPre=-/usr/bin/podman rm -f traefik
 ExecStart=/usr/bin/podman run --name traefik --rm --network host \
-  -v /run/podman/podman.sock:/var/run/docker.sock:z \
   -v /etc/traefik/traefik.yml:/etc/traefik/traefik.yml:ro,z \
   -v /etc/traefik/dynamic:/etc/traefik/dynamic:ro,z \
   -v /etc/traefik/acme:/etc/traefik/acme:z \

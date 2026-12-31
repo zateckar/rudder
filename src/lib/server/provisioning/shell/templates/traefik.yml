@@ -51,10 +51,6 @@ metrics:
     addEntryPointsLabels: true
 
 providers:
-  docker:
-    endpoint: "unix:///var/run/docker.sock"
-    exposedByDefault: false
-    watch: true
   file:
     directory: /etc/traefik/dynamic
     watch: true

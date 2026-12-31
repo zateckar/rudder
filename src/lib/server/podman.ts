@@ -344,6 +344,22 @@ export interface PodmanVolume {
   labels: Record<string, string>;
 }
 
+/** Native one-shot stats. Podman 4 reports flat network totals and 5 can
+ * report each interface separately. CPUNano counts CPU time across cores. */
+export interface LibpodStats {
+  ContainerID: string;
+  CPU: number;
+  CPUNano: number;
+  SystemNano: number;
+  MemUsage: number;
+  MemLimit: number;
+  NetInput?: number;
+  NetOutput?: number;
+  Network?: Record<string, { RxBytes: number; TxBytes: number }> | null;
+  BlockInput: number;
+  BlockOutput: number;
+}
+
 export interface ContainerStats {
   cpu_stats: {
     cpu_usage: {
@@ -1939,6 +1955,16 @@ export class PodmanClient {
 
   async getContainerStats(id: string): Promise<ContainerStats> {
     return this.request<ContainerStats>(`/containers/${id}/stats?stream=false`);
+  }
+
+  /** Without a list of IDs Libpod skips containers lost during collection.
+   * Never request stopped containers or a continuous stream. */
+  async getRunningStats(): Promise<LibpodStats[]> {
+    const report = await this.request<{ Stats: LibpodStats[]; Error?: unknown }>(
+      '/v4.0.0/libpod/containers/stats?stream=false', { timeoutMs: 10_000 },
+    );
+    if (report?.Error || !Array.isArray(report?.Stats)) throw new Error('Invalid Podman stats report');
+    return report.Stats;
   }
 
   async getImageJson(name: string): Promise<ImageInspect> {

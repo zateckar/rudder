@@ -1,23 +1,11 @@
 /**
  * Routing configuration generated from the database.
  *
- * Workers in `http` routing mode fetch this document and drop it into
- * `/etc/traefik/dynamic/routes.yml`, where Traefik's file provider picks it up.
- * The alternative — `labels` mode — stamps the same routing into container
- * labels at creation time, which is why changing a rate limit or an auth mode
- * used to need a redeploy.
- *
- * The correctness argument for the migration is equivalence: rather than
- * writing a second generator that must be kept in step with
- * `generateTraefikLabelsForApp`, this module calls that same function and
- * translates its output. `labelsToDynamicConfig` is the Traefik docker
- * provider's transformation, done here instead of there. A test runs both over
- * one fixture and compares.
+ * Workers persist this document as /etc/traefik/dynamic/routes.yml.
  */
 import { createHash } from 'node:crypto';
 import {
-  generateTraefikLabelsForApp,
-  routeIdentifier,
+  generateTraefikConfigForApp,
   renderGlobalOidcConfig,
   usableTokenHeaders,
   usesGlobalOidc,
@@ -70,143 +58,6 @@ export function pruneEmptySections(config: DynamicConfig): ServedConfig {
   return { http };
 }
 
-/**
- * Traefik's file provider expects camelCase where the label vocabulary is all
- * lowercase. Only our own generated keys appear here — user-supplied `traefik.*`
- * labels are stripped long before this point.
- */
-const RENAMES: Record<string, string> = {
-  loadbalancer: 'loadBalancer',
-  healthcheck: 'healthCheck',
-  certresolver: 'certResolver',
-  entrypoints: 'entryPoints',
-  ratelimit: 'rateLimit',
-  passhostheader: 'passHostHeader',
-};
-
-/** Leaves Traefik unmarshals into an integer. Everything else stays a string. */
-const NUMERIC_LEAVES = new Set(['average', 'burst']);
-
-/** Values that are lists in the file provider but comma-joined in a label. */
-const LIST_LEAVES = new Set(['entryPoints', 'middlewares']);
-
-function setPath(root: any, path: string[], value: unknown): void {
-  let node = root;
-  for (let i = 0; i < path.length - 1; i++) {
-    const key = path[i];
-    // `routers.x.tls` arrives as the string "true" and then again as the parent
-    // of `certResolver`. Whichever order they land in, the object wins.
-    if (node[key] === undefined || typeof node[key] !== 'object' || node[key] === null) {
-      node[key] = {};
-    }
-    node = node[key];
-  }
-  const leaf = path[path.length - 1];
-  if (typeof node[leaf] === 'object' && node[leaf] !== null) return; // don't clobber `tls: {}`
-  node[leaf] = value;
-}
-
-/**
- * Convert the flat `traefik.*` label map into the nested document the file
- * provider consumes.
- *
- * Middleware references are rewritten from `@docker` to `@file`: in labels mode
- * a per-app middleware is defined by the docker provider, here it is defined by
- * the same file that references it.
- */
-export function labelsToDynamicConfig(labels: Record<string, string>): DynamicConfig {
-  const config: DynamicConfig = { http: { routers: {}, services: {}, middlewares: {} } };
-
-  for (const [rawKey, rawValue] of Object.entries(labels)) {
-    if (!rawKey.startsWith('traefik.http.')) continue; // `traefik.enable` is provider-level
-
-    // Plugin configuration is passed through verbatim — the OIDC plugin matches
-    // its own PascalCase keys, and `Scopes[0]` style indices become arrays.
-    const pluginAt = rawKey.indexOf('.plugin.');
-    if (pluginAt !== -1) {
-      const head = rawKey.slice('traefik.'.length, pluginAt).split('.');
-      const tail = rawKey.slice(pluginAt + 1).split('.');
-      applyIndexedPath(config, [...head, ...tail], rawValue);
-      continue;
-    }
-
-    const segments = rawKey.slice('traefik.'.length).split('.');
-    const path: string[] = [];
-    for (let i = 0; i < segments.length; i++) {
-      // Router, service and middleware names are user data and must not be
-      // renamed — only the schema keys around them are.
-      const isName = i === 2;
-      path.push(isName ? segments[i] : (RENAMES[segments[i]] ?? segments[i]));
-    }
-
-    const leaf = path[path.length - 1];
-    let value: unknown = rawValue;
-
-    if (leaf === 'url' && path[path.length - 2] === 'server') {
-      // `services.X.loadBalancer.server.url` -> `servers: [{ url }]`
-      setPath(config, [...path.slice(0, -2), 'servers'], [{ url: rawValue }]);
-      continue;
-    }
-    if (LIST_LEAVES.has(leaf)) {
-      value = rawValue.split(',').map((v) => v.trim().replace(/@docker$/, '@file')).filter(Boolean);
-    } else if (NUMERIC_LEAVES.has(leaf)) {
-      value = Number(rawValue);
-    } else if (rawValue === 'true' || rawValue === 'false') {
-      value = rawValue === 'true';
-    }
-
-    // `routers.x.tls: true` means "terminate TLS with the defaults"; the file
-    // provider spells that as an empty object.
-    if (leaf === 'tls' && value === true) {
-      setPath(config, path, {});
-      continue;
-    }
-
-    setPath(config, path, value);
-  }
-
-  return config;
-}
-
-/** Handle `Scopes[0]` / `AssertClaims[0].AnyOf[1]` segments, building arrays. */
-function applyIndexedPath(root: any, path: string[], value: string): void {
-  let node: any = root;
-  for (let i = 0; i < path.length; i++) {
-    const last = i === path.length - 1;
-    const match = path[i].match(/^(.+)\[(\d+)\]$/);
-    const key = match ? match[1] : path[i];
-    const index = match ? Number(match[2]) : null;
-
-    if (index === null) {
-      if (last) {
-        if (key === 'MaxAge' && path[i - 1] === 'SessionCookie') {
-          node[key] = Number(value);
-        } else {
-          node[key] = value === 'true' ? true : value === 'false' ? false : value;
-        }
-      } else {
-        node[key] ??= {};
-        node = node[key];
-      }
-      continue;
-    }
-
-    node[key] ??= [];
-    if (last) {
-      node[key][index] = value;
-    } else {
-      node[key][index] ??= {};
-      node = node[key][index];
-    }
-  }
-}
-
-/**
- * Per-application Traefik options, derived from editable application settings.
- *
- * Shared with the deploy path so `labels` and `http` mode workers apply exactly
- * the same rate limit, auth mode and health check.
- */
 /**
  * A stored rate limit, if it is one Traefik can take. Rows written before the
  * write sites validated their input can hold fractions or huge values, and one
@@ -292,7 +143,7 @@ export interface RouteGroup {
   domain: string;
   /** One per entryPoint, in entryPoint order. Index 0 is the 443 route. */
   entries: RouteEntry[];
-  /** Compose services carry no per-app middleware, matching the deploy path. */
+  /** Includes compose services, matching the deploy path. */
   middlewareOpts?: AppMiddlewareOptions;
   networkPolicies?: readonly (NetworkPolicy | null)[];
 }
@@ -354,19 +205,9 @@ export function configForRouteGroups(
       continue;
     }
 
-    const labels = generateTraefikLabelsForApp(
-      group.routerBase,
-      group.domain,
-      group.entries.map((entry) => ({
-        key: entry.key,
-        entryPoint: entry.entryPoint,
-        hostPort: entry.ports[0],
-      })),
-      true,
-      group.middlewareOpts,
-      globalOidcEnabled,
+    const generated: DynamicConfig = generateTraefikConfigForApp(
+      group.routerBase, group.domain, group.entries, true, group.middlewareOpts, globalOidcEnabled,
     );
-    const generated = labelsToDynamicConfig(labels);
     if (group.networkPolicies) {
       const policies = group.networkPolicies;
       const geographic = policies.some(hasGeographicRules);
@@ -391,7 +232,7 @@ export function configForRouteGroups(
         const rule = networkDenialRule(router.rule, policies);
         if (!rule) continue;
         // Keep the normal host router for allowed clients. The denial router
-        // wins over regular routes, legacy labels, and learning overlays.
+        // wins over regular routes and learning overlays.
         const identity = JSON.stringify([group.domain, router.entryPoints]);
         const denialName = 'rudder-network-deny-' + createHash('sha256').update(identity).digest('hex');
         generated.http.routers[denialName] = {
@@ -401,21 +242,6 @@ export function configForRouteGroups(
           priority: 1_000_000,
           service: 'noop@internal',
         };
-      }
-    }
-
-    // Replicas: one service per entryPoint, one server per container. The labels
-    // only ever describe a single backend; this is the part that makes
-    // blue/green a change to this function rather than a container recreate.
-    for (const entry of group.entries) {
-      // The same name the generator gave the service. Built independently it
-      // drifted from the generator, and a long application name then matched nothing.
-      const serviceName = routeIdentifier(group.routerBase, entry.key);
-      const service = generated.http.services[serviceName];
-      if (service?.loadBalancer) {
-        service.loadBalancer.servers = entry.ports.map((port) => ({
-          url: `http://127.0.0.1:${port}`,
-        }));
       }
     }
 
@@ -512,11 +338,6 @@ export function containerRoutes(container: {
 
 /**
  * The routed groups on a worker, in a stable order.
- *
- * Split out of `buildWorkerDynamicConfig` because the SSH push that maintains
- * `global-oidc.yml` on a `labels`-mode worker needs the same list, and reaching
- * it through a second query would be a second definition of "which applications
- * are routed here" to keep in step.
  */
 export async function routeGroupsForWorker(
   workerId: string,
@@ -536,7 +357,20 @@ export async function routeGroupsForWorker(
   // next fetch. Rows default to `active`, so nothing changes for an application
   // deployed before generations existed.
   const rows = await db
-    .select({ app: applications, container: containers })
+    // Manifest, environment and labels can dwarf the routes, especially across replicas.
+    .select({
+      app: {
+        id: applications.id, authType: applications.authType, authConfig: applications.authConfig,
+        rateLimitAvg: applications.rateLimitAvg, rateLimitBurst: applications.rateLimitBurst,
+        oidcIdTokenHeader: applications.oidcIdTokenHeader, oidcAccessTokenHeader: applications.oidcAccessTokenHeader,
+        healthcheck: applications.healthcheck, adminNetworkPolicy: applications.adminNetworkPolicy,
+        teamNetworkPolicy: applications.teamNetworkPolicy,
+      },
+      container: {
+        routerName: containers.routerName, domain: containers.domain,
+        exposedPort: containers.exposedPort, routes: containers.routes,
+      },
+    })
     .from(containers)
     .innerJoin(applications, eq(containers.applicationId, applications.id))
     .where(
@@ -607,14 +441,7 @@ export async function routeGroupsForWorker(
         entryPoint: route.entryPoint,
         ports: [route.hostPort],
       })),
-      // Every type, with no exception for compose. The deploy path calls
-      // `buildMiddlewareOpts(app)` unconditionally, and the two must agree:
-      // excluding compose here published a compose application with per-app
-      // OIDC as unauthenticated in http mode while the same application on a
-      // labels-mode worker got its middleware, and dropped its rate limit
-      // besides. The reverse was just as wrong — `authType: 'none'` reached
-      // `generateTraefikLabelsForApp` as `undefined`, which is not the same
-      // statement, so a public compose app had global OIDC attached anyway.
+      // Apply the same authentication and rate limits across all deployment formats.
       middlewareOpts,
       networkPolicies: [networkPolicy, app.adminNetworkPolicy, app.teamNetworkPolicy],
     });
@@ -631,7 +458,12 @@ export async function buildWorkerDynamicConfig(workerId: string): Promise<Served
     import('./encryption'),
   ]);
 
-  const worker = await db.select().from(workers).where(eq(workers.id, workerId)).get();
+  const worker = await db.select({
+    id: workers.id, networkPolicy: workers.networkPolicy, baseDomain: workers.baseDomain,
+    oidcEnabled: workers.oidcEnabled, oidcProviderUrl: workers.oidcProviderUrl,
+    oidcClientId: workers.oidcClientId, oidcClientSecret: workers.oidcClientSecret,
+    oidcEncryptionKey: workers.oidcEncryptionKey, oidcCallbackPath: workers.oidcCallbackPath,
+  }).from(workers).where(eq(workers.id, workerId)).get();
   if (!worker) throw new Error(`Worker ${workerId} not found`);
 
   const groups = await routeGroupsForWorker(workerId, worker.networkPolicy);
@@ -667,7 +499,7 @@ export async function buildWorkerDynamicConfig(workerId: string): Promise<Served
             callbackPath: worker.oidcCallbackPath,
           },
           // The per-application copies travel with the routers that reference
-          // them, which is why token forwarding needs no push in this mode.
+          // them, which is why token forwarding needs no separate push.
           tokenForwardingApps(groups, globalOidcConfigured),
         ),
       ) as DynamicConfig;
@@ -677,4 +509,14 @@ export async function buildWorkerDynamicConfig(workerId: string): Promise<Served
   const geography = groups.some((group) => group.networkPolicies?.some(hasGeographicRules))
     ? (await geographicDataset())?.index : undefined;
   return assembleWorkerConfig(groups, globalOidcConfigured, globalOidcMiddleware, geography);
+}
+
+/** Only project the router table. Middleware definitions contain secrets. */
+export function dashboardRoutes({ http }: ServedConfig) {
+  return Object.entries(http.routers ?? {}).map(([router, config]) => ({
+    router,
+    rule: config.rule,
+    entrypoint: (config.entryPoints ?? config.entrypoints ?? []).join(', '),
+    service: config.service,
+  }));
 }

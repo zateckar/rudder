@@ -5,6 +5,8 @@ import { tmpdir } from 'node:os';
 import { routingHash } from '../routing-convergence';
 import { generateProvisioningScript } from './index';
 
+const controlPlane = { endpoint: 'https://example.com/routes', appsecEndpoint: 'https://example.com/appsec', token: 'deadbeef' };
+
 const python = Bun.which(process.platform === 'win32' ? 'python' : 'python3');
 const bash = process.platform === 'win32'
   ? ['D:/UTL/Scoop/apps/git/current/bin/bash.exe', 'C:/Program Files/Git/bin/bash.exe'].find(existsSync)
@@ -22,7 +24,7 @@ function loaded(body: any, hash: string): any {
     services: Object.fromEntries(Object.entries(body.http.services ?? {}).map(([k, v]: any) => [k + '@file', { ...v, status: 'enabled' }])) };
 }
 
-async function runFetch(body: any, active: any, options: { same?: boolean; previous?: any; badHash?: boolean; installFails?: boolean; ackFails?: boolean } = {}) {
+async function runFetch(body: any, active: any, options: { same?: boolean; conditional?: boolean; previous?: any; badHash?: boolean; installFails?: boolean; ackFails?: boolean } = {}) {
   const directory = mkdtempSync(join(temp, 'run-'));
   const path = (name: string) => join(directory, name).replaceAll('\\', '/');
   const shellPath = (name: string) => path(name).replace(/^([A-Za-z]):/, (_, drive: string) => `/${drive.toLowerCase()}`);
@@ -42,8 +44,10 @@ async function runFetch(body: any, active: any, options: { same?: boolean; previ
     if (options.installFails) writeFileSync(path('bin/mv'), '#!/bin/bash\nexit 1\n');
     writeFileSync(path('bin/curl'), `#!/bin/bash
 post=0
+conditional=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
+    -H) shift; [ "$1" = 'If-None-Match: "${hash}"' ] && conditional=1 ;;
     -X) shift; [ "$1" = POST ] && post=1 ;;
     -o) shift; output="$1" ;;
     -D) shift; headers="$1" ;;
@@ -54,11 +58,17 @@ if [ "$post" = 1 ]; then
   echo posted >> "${path('posts')}"
   exit ${options.ackFails ? 22 : 0}
 fi
+if [ "$conditional" = 1 ]; then
+  printf 'HTTP/1.1 304 Not Modified\\r\\nX-Rudder-Config-Hash: ${hash}\\r\\n' > "$headers"
+  printf 304
+  exit 0
+fi
 cp "${path('body.json')}" "$output"
 printf 'HTTP/1.1 200 OK\\r\\nX-Rudder-Config-Hash: ${options.badHash ? 'a'.repeat(64) : hash}\\r\\n' > "$headers"
 printf 200
 `);
     for (const name of ['verify', 'bin/curl', 'bin/flock', 'bin/sleep', ...(options.installFails ? ['bin/mv'] : [])]) chmodSync(path(name), 0o755);
+    if (options.conditional) writeFileSync(path('state/routing-applied.json'), bodyText);
     if (options.previous) writeFileSync(path('state/routing-applied.json'), JSON.stringify(options.previous));
     if (options.same) {
       const copy = structuredClone(body);
@@ -81,7 +91,7 @@ printf 200
 
 describe('worker routing installation acknowledgement', () => {
   test('provisioning binds its API only to loopback and installs the verifier', () => {
-    const script = generateProvisioningScript('worker', { baseDomain: 'example.com' });
+    const script = generateProvisioningScript('worker', { controlPlane, baseDomain: 'example.com' });
     const encoded = script.match(/echo "([^"]*)" \| base64 -d > \/etc\/traefik\/traefik\.yml/)![1];
     const config = Bun.YAML.parse(Buffer.from(encoded, 'base64').toString()) as any;
     expect(config.entryPoints['routing-admin'].address).toBe('127.0.0.1:8083');
@@ -98,11 +108,16 @@ describe('worker routing installation acknowledgement', () => {
       expect(result.state.routing_fetch_ok).toBe(1);
     }
   });
+  shellTest('conditional fetch still repairs missing routes and verifies before acknowledging', async () => {
+    const hash = routingHash(JSON.stringify(fixture));
+    const result = await runFetch(fixture, loaded(fixture, hash), { conditional: true });
+    expect(result, result.stderr).toMatchObject({ exitCode: 0, target: true, posts: 1, state: { routing_fetch_code: 304 } });
+  });
   shellTest('never acknowledges old backend URLs even when router and service names match', async () => {
     const hash = routingHash(JSON.stringify(fixture));
     const stale = loaded(fixture, hash);
     stale.services['shop@file'].loadBalancer.servers[0].url = 'http://127.0.0.1:31001';
-    const result = await runFetch(fixture, stale);
+    const result = await runFetch(fixture, stale, { conditional: true, same: true });
     expect(result.exitCode).toBe(1);
     expect(result.posts).toBe(0);
     expect(result.state.routing_fetch_detail).toBe('reload-failed');
@@ -127,4 +142,18 @@ describe('worker routing installation acknowledgement', () => {
       if (!('ackFails' in options)) expect(result.posts).toBe(0);
     }
   });
+});
+
+shellTest('OIDC provisioning pins new installs and refuses ambiguous downgrade decisions', () => {
+  const script = generateProvisioningScript('worker', { controlPlane });
+  const fn = script.slice(script.indexOf('step_plugin_version()'), script.indexOf('step_traefik_config()'))
+    .replaceAll('/etc/traefik/traefik.yml', 'traefik.yml');
+  const dir = mkdtempSync(join(temp, 'oidc-'));
+  for (const [installed, expected] of [['', 'v0.25.1'], ['v0.9.9', 'v0.25.1'], ['v0.25.2', 'v0.25.2'], ['unknown', '']]) {
+    if (installed) writeFileSync(join(dir, 'traefik.yml'),
+      '  moduleName: github.com/sevensolutions/traefik-oidc-auth\n  version: ' + installed + '\n');
+    const result = Bun.spawnSync([bash!, '-c', fn + '\nstep_plugin_version && echo "$OIDC_VERSION"'], { cwd: dir });
+    expect(result.exitCode === 0, result.stderr.toString()).toBe(!!expected);
+    if (expected) expect(result.stdout.toString().trim().split('\n').at(-1)).toBe(expected);
+  }
 });

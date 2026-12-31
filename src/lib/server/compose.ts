@@ -372,7 +372,6 @@ export function parseCompose(manifest: string, ctx: PlanContext): DeploymentPlan
 
     if (service.labels) {
       // Strip any traefik.* labels from user-provided compose to prevent route hijacking
-      // (our auto-generated Traefik labels are applied below and should not be overridden)
       const entries = Object.entries(service.labels as Record<string, string>);
       const dropped = entries.filter(([k]) => k.toLowerCase().startsWith('traefik.'));
       const sanitized = Object.fromEntries(

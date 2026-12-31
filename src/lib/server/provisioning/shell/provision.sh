@@ -66,7 +66,7 @@ step_app_runtime_package() (
   esac
   if [ -z "$expected" ]; then
     # The control plane sends only the package for the architecture it detected.
-    echo "No app runtime package was sent for $arch"
+    echo "No app runtime package was sent for $arch (already current or unavailable)"
     return 0
   fi
   [[ "$expected" =~ ^[a-f0-9]{64}$ ]] || return 1
@@ -487,41 +487,6 @@ step_podman_api() {
   fi
 }
 
-# Resolve the latest release tag of a GitHub repository, falling back to the
-# version already pinned in this worker's traefik.yml.
-#
-# This used to fall back to a hardcoded default, which meant an unreachable
-# GitHub silently *downgraded* the bouncer or the OIDC plugin on a worker that
-# was running something newer — a security control quietly moving backwards
-# with nothing in the log to say so. Keeping what is installed is a no-change;
-# it is announced, and only a worker with no pinned version at all fails.
-get_latest_github_tag() {
-  local repo=$1
-  local pin_pattern=$2
-  local tag
-  tag=$(curl -sI --max-time 20 "https://github.com/${repo}/releases/latest" \
-        | grep -i location | sed -E -n 's|.*tag/(.*)|\1|p' | tr -d '\r')
-  if [ -n "$tag" ]; then
-    echo "$tag"
-    return 0
-  fi
-
-  local installed=""
-  if [ -f /etc/traefik/traefik.yml ]; then
-    installed=$(grep -A2 "${pin_pattern}" /etc/traefik/traefik.yml \
-                | sed -E -n 's/^[[:space:]]*version:[[:space:]]*(.+)$/\1/p' | head -1)
-  fi
-  if [ -n "$installed" ] && [ "$installed" != "OIDC_VERSION_PLACEHOLDER" ]; then
-    echo "WARNING: could not reach GitHub for ${repo}; keeping the installed version ${installed}" >&2
-    echo "$installed"
-    return 0
-  fi
-
-  echo "ERROR: could not determine a version for ${repo} and none is installed." >&2
-  echo "ERROR: Traefik will not start without its plugins — refusing to continue." >&2
-  return 1
-}
-
 # Platform image versions, pinned in src/lib/server/provisioning/index.ts.
 #
 # Deliberately explicit, never `latest`. `podman pull` runs unconditionally on
@@ -559,7 +524,23 @@ step_platform_images() {
 }
 
 step_plugin_version() {
-  OIDC_VERSION=$(get_latest_github_tag "sevensolutions/traefik-oidc-auth" "sevensolutions/traefik-oidc-auth")
+  # Pin clean installs and upgrades. Never silently downgrade a newer worker.
+  OIDC_VERSION=v0.25.1
+  local installed
+  if [ -f /etc/traefik/traefik.yml ]; then
+    installed=$(grep -A2 'moduleName: github.com/sevensolutions/traefik-oidc-auth' /etc/traefik/traefik.yml |
+      sed -E -n 's/^[[:space:]]*version:[[:space:]]*([^[:space:]]+).*/\1/p' | head -1)
+    if [ -n "$installed" ] && [ "$installed" != "OIDC_VERSION_PLACEHOLDER" ]; then
+      if ! [[ "$installed" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        echo "Unrecognized OIDC plugin version, refusing to continue" >&2
+        return 1
+      fi
+      if ! printf '%s\n' "$installed" "$OIDC_VERSION" | sort -V -C; then
+        echo "OIDC plugin is newer than the pin, keeping the installed version $installed"
+        OIDC_VERSION=$installed
+      fi
+    fi
+  fi
 }
 
 step_traefik_config() {
@@ -598,10 +579,8 @@ step_traefik_config() {
   echo "{{CROWDSEC_MIDDLEWARE_B64}}" | base64 -d > /etc/traefik/dynamic/crowdsec.yml
   echo "crowdsec.yml (CrowdSec AppSec middleware) written"
 
-  if [ -n "{{GLOBAL_OIDC_MIDDLEWARE_B64}}" ]; then
-    echo "{{GLOBAL_OIDC_MIDDLEWARE_B64}}" | base64 -d > /etc/traefik/dynamic/global-oidc.yml
-    echo "global-oidc.yml (Global OIDC middleware) written"
-  fi
+  # Worker OIDC now travels in routes.yml. A second definition conflicts with it.
+  rm -f /etc/traefik/dynamic/global-oidc.yml
 
   cat > /etc/logrotate.d/traefik << 'LOGROTATEEOF'
 /var/log/traefik/access.log {
@@ -791,7 +770,10 @@ systemctl daemon-reload
 systemctl enable --now rudder-netavark-cleanup.timer
 echo "Netavark cleanup timer installed (runs every 5 min)"
 
-# ── Routing configuration fetch (http routing mode only) ───────────────
+# Avoid racing a scheduled fetch or reporting a previous provision's result.
+systemctl stop rudder-traefik-config.timer 2>/dev/null || true
+systemctl stop rudder-traefik-config.service 2>/dev/null || true
+rm -f /var/lib/rudder/routing-fetch.json
 
 echo "{{TRAEFIK_CONFIG_SCRIPT_B64}}" | base64 -d > /usr/local/bin/rudder-traefik-config.sh
 chmod +x /usr/local/bin/rudder-traefik-config.sh
@@ -804,69 +786,30 @@ systemctl daemon-reload
 mkdir -p /etc/rudder
 chmod 700 /etc/rudder
 
-# This worker's own identity, in both routing modes.
-#
-# /api/workers/register picks its target from the hostname in the request body,
-# so the shared registration secret cannot say *which* worker is calling and this
-# token is what does. It lives here rather than in traefik-config.env because
-# that file is removed on a labels-mode run, and workers in both modes register.
-if [ -n "{{WORKER_TOKEN}}" ]; then
-  umask 077
-  cat > /etc/rudder/worker.env <<RWEOF
+umask 077
+cat > /etc/rudder/worker.env <<RWEOF
 WORKER_TOKEN={{WORKER_TOKEN}}
 RWEOF
-  chmod 600 /etc/rudder/worker.env
-  umask 022
-fi
+chmod 600 /etc/rudder/worker.env
+echo "{{CONFIG_ENV_B64}}" | base64 -d > /etc/rudder/traefik-config.env
+chmod 600 /etc/rudder/traefik-config.env
+umask 022
 
-if [ -n "{{CONFIG_ENV_B64}}" ]; then
-  # The token is a bearer credential for an endpoint that describes every route
-  # on this worker, so the file it lives in is never world-readable.
-  #
-  # Written from base64, not a heredoc: an unquoted heredoc would expand `$`,
-  # backticks and `\` in the proxy credentials here, as root. The file is rewritten
-  # whole on every run, so clearing the credentials in Rudder removes them.
-  umask 077
-  echo "{{CONFIG_ENV_B64}}" | base64 -d > /etc/rudder/traefik-config.env
-  chmod 600 /etc/rudder/traefik-config.env
-  umask 022
-
-  systemctl enable --now rudder-traefik-config.timer
-  # Fetch once synchronously so the worker has its routes before this script
-  # reports success, rather than up to a timer period later.
-  #
-  # The outcome is echoed as a parseable marker, not only as prose. Provisioning
-  # used to print a WARNING here and go on to report "Worker provisioned
-  # successfully" — so a worker that could not fetch a single route looked
-  # identical to one that was fully working, and the operator's next move
-  # (redeploy the applications, dropping their labels) took the applications
-  # off the air with nothing to replace them.
-  if /usr/local/bin/rudder-traefik-config.sh; then
-    echo "Routing configuration fetched from control plane"
-  else
-    echo "WARNING: could not fetch routing configuration from the control plane"
-    echo "WARNING: the worker will retry every 10s; applications stay on their"
-    echo "WARNING: existing routes until the fetch succeeds."
-  fi
-  if [ -r /var/lib/rudder/routing-fetch.json ]; then
-    echo "ROUTING_FETCH_STATE=$(tr -d '\n' < /var/lib/rudder/routing-fetch.json)"
-  else
-    echo "ROUTING_FETCH_STATE={\"routing_fetch_code\":0,\"routing_fetch_ok\":0,\"routing_fetch_detail\":\"no-state\"}"
-  fi
+if /usr/local/bin/rudder-traefik-config.sh; then
+  echo "Routing configuration fetched from control plane"
 else
-  # labels routing mode: routing comes from container labels via the docker
-  # provider. Leave no stale routes.yml behind from a previous http-mode run,
-  # or its routers would shadow the label-derived ones.
-  systemctl disable --now rudder-traefik-config.timer 2>/dev/null || true
-  rm -f /etc/rudder/traefik-config.env /etc/traefik/dynamic/routes.yml
-  echo "Routing mode: labels (container labels drive Traefik)"
+  echo "WARNING: could not fetch routing configuration from the control plane"
+  echo "WARNING: the worker will retry every 10s; applications stay on their"
+  echo "WARNING: existing routes until the fetch succeeds."
 fi
+if [ -r /var/lib/rudder/routing-fetch.json ]; then
+  echo "ROUTING_FETCH_STATE=$(tr -d '\n' < /var/lib/rudder/routing-fetch.json)"
+else
+  echo "ROUTING_FETCH_STATE={\"routing_fetch_code\":0,\"routing_fetch_ok\":0,\"routing_fetch_detail\":\"no-state\"}"
+fi
+systemctl enable --now rudder-traefik-config.timer || exit 1
 
-# ── CrowdSec AppSec exclusions (both routing modes) ────────────────────
-#
-# Which CRS rules an application is exempt from has nothing to do with how
-# Traefik learns its routes, so unlike the block above this is not conditional
-# on the routing mode.
+# CrowdSec AppSec exclusions
 
 echo "{{APPSEC_CONFIG_SCRIPT_B64}}" | base64 -d > /usr/local/bin/rudder-appsec-config.sh
 chmod +x /usr/local/bin/rudder-appsec-config.sh
@@ -874,29 +817,23 @@ echo "{{APPSEC_CONFIG_SERVICE_B64}}" | base64 -d > /etc/systemd/system/rudder-ap
 echo "{{APPSEC_CONFIG_TIMER_B64}}" | base64 -d > /etc/systemd/system/rudder-appsec-config.timer
 systemctl daemon-reload
 
-if [ -n "{{APPSEC_ENV_B64}}" ]; then
-  # Base64 for the same reason as traefik-config.env above.
-  umask 077
-  echo "{{APPSEC_ENV_B64}}" | base64 -d > /etc/rudder/appsec-config.env
-  chmod 600 /etc/rudder/appsec-config.env
-  umask 022
+# Base64 for the same reason as traefik-config.env above.
+umask 077
+echo "{{APPSEC_ENV_B64}}" | base64 -d > /etc/rudder/appsec-config.env
+chmod 600 /etc/rudder/appsec-config.env
+umask 022
 
-  systemctl enable --now rudder-appsec-config.timer
-  # Fetched once synchronously so a worker comes up with the exclusions its
-  # applications already have, rather than banning their users for a minute
-  # first. The restart inside the script is a no-op here — CrowdSec has only
-  # just been started with this file already in place.
-  if /usr/local/bin/rudder-appsec-config.sh; then
-    echo "AppSec exclusions fetched from control plane"
-  else
-    echo "WARNING: could not fetch AppSec exclusions from the control plane"
-    echo "WARNING: the worker will retry every minute; until it succeeds the"
-    echo "WARNING: full ruleset applies to every application."
-  fi
+systemctl enable --now rudder-appsec-config.timer
+# Fetched once synchronously so a worker comes up with the exclusions its
+# applications already have, rather than banning their users for a minute
+# first. The restart inside the script is a no-op here — CrowdSec has only
+# just been started with this file already in place.
+if /usr/local/bin/rudder-appsec-config.sh; then
+  echo "AppSec exclusions fetched from control plane"
 else
-  systemctl disable --now rudder-appsec-config.timer 2>/dev/null || true
-  rm -f /etc/rudder/appsec-config.env
-  echo "AppSec exclusions: not configured (no control-plane URL)"
+  echo "WARNING: could not fetch AppSec exclusions from the control plane"
+  echo "WARNING: the worker will retry every minute; until it succeeds the"
+  echo "WARNING: full ruleset applies to every application."
 fi
 
 # ── Patch-state scan ───────────────────────────────────────────────────

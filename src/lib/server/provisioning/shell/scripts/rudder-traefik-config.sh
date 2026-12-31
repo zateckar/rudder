@@ -54,7 +54,7 @@ STATEEOF
 
 # Timer and manual runs must not install/acknowledge different bodies concurrently.
 command -v flock >/dev/null 2>&1 || { record 0 0 lock-unavailable; exit 1; }
-exec 9>/etc/rudder/routing-fetch.lock
+exec 9>/etc/rudder/routing-fetch.lock || exit 1
 flock -n 9 || exit 0
 
 # Response headers are kept so a 401 can be attributed.
@@ -100,8 +100,14 @@ else
   AUTH_ARGS=(-H "Authorization: Bearer ${CONFIG_TOKEN}")
 fi
 
+# Hash the acknowledged source, never the marker-bearing Traefik document.
+# A missing or damaged cache will fetch the authoritative bytes again.
+CONDITIONAL=()
+if [ -f "$APPLIED" ] && digest=$(sha256sum < "$APPLIED"); then
+  CONDITIONAL=(-H "If-None-Match: \"${digest%% *}\"")
+fi
 HTTP_CODE=$(curl -fsS --max-time 15 \
-     "${AUTH_ARGS[@]}" \
+     "${AUTH_ARGS[@]}" "${CONDITIONAL[@]}" \
      -o "$STAGE" \
      -D "$HEADERS" \
      -w '%{http_code}' \
@@ -139,7 +145,15 @@ fi
 
 # The hash identifies the exact served body. Fetching it is not installation.
 HASH=$(awk 'tolower($1) == "x-rudder-config-hash:" { gsub("\r", "", $2); print $2 }' "$HEADERS" | tail -1)
-if ! "$VERIFY" prepare "$STAGE" "$HASH" "$INSTALL_STAGE"; then
+SOURCE=$STAGE
+if [ "$HTTP_CODE" -eq 304 ]; then
+  SOURCE=$APPLIED
+elif [ "$HTTP_CODE" -ne 200 ]; then
+  record "$HTTP_CODE" 0 http
+  exit 1
+fi
+# prepare recomputes the returned hash even on 304 and repairs a lost target.
+if ! "$VERIFY" prepare "$SOURCE" "$HASH" "$INSTALL_STAGE"; then
   record "$HTTP_CODE" 0 not-a-document
   echo "response failed routing validation - keeping ${TARGET}"
   exit 1
@@ -152,7 +166,10 @@ copy_state() {
 }
 # Preserve the previously installed component names across retries, so a
 # rejected reload cannot be acknowledged just because the new marker exists.
-if [ -f "$APPLIED" ]; then
+if [ "$HTTP_CODE" -eq 304 ]; then
+  # The verified previous file is already on disk. Avoid two atomic copies per poll.
+  PREVIOUS=$APPLIED
+elif [ -f "$APPLIED" ]; then
   copy_state "$APPLIED" "$PREVIOUS" || { record "$HTTP_CODE" 0 install-failed; exit 1; }
 elif [ ! -f "$PREVIOUS" ] && [ -f "$TARGET" ]; then
   copy_state "$TARGET" "$PREVIOUS" || { record "$HTTP_CODE" 0 install-failed; exit 1; }
@@ -169,7 +186,7 @@ fi
 # marker is on the same file-provider snapshot and loopback-only entryPoint.
 LOADED=0
 for _attempt in $(seq 1 20); do
-  if "$VERIFY" verify "$STAGE" "$HASH" "$PREVIOUS"; then LOADED=1; break; fi
+  if "$VERIFY" verify "$SOURCE" "$HASH" "$PREVIOUS"; then LOADED=1; break; fi
   sleep 0.5
 done
 if [ "$LOADED" -ne 1 ]; then
@@ -186,5 +203,7 @@ if ! curl -fsS --max-time 15 "${AUTH_ARGS[@]}" \
   record "$HTTP_CODE" 0 ack-failed
   exit 1
 fi
-copy_state "$STAGE" "$APPLIED" || { record "$HTTP_CODE" 0 install-failed; exit 1; }
+if [ "$HTTP_CODE" -ne 304 ]; then
+  copy_state "$STAGE" "$APPLIED" || { record "$HTTP_CODE" 0 install-failed; exit 1; }
+fi
 record "$HTTP_CODE" 1 ok
