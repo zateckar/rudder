@@ -19,7 +19,9 @@ for attempt in range(30):
     try:
         fetch("/api/health", {"application/json"})
         break
-    except URLError:
+    # Docker can accept the connection before Bun listens and reset it
+    # while urllib reads the response, outside urllib's URLError wrapper.
+    except (URLError, ConnectionError, TimeoutError):
         if attempt == 29:
             raise
         time.sleep(1)
