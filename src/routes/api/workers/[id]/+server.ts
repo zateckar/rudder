@@ -7,6 +7,7 @@ import { requireWorker, route } from '#lib/server/auth.ts';
 import { evictPodmanClient } from '#lib/server/podman-client.ts';
 import { parseJsonBody, schemas } from '#lib/server/validation.ts';
 import { forgetWorkerInfo } from '#lib/server/worker-info-cache.ts';
+import { isLocked, workerDeployLock } from '#lib/server/locks.ts';
 
 /**
  * A worker as the browser may see it.
@@ -44,7 +45,8 @@ export const PATCH: RequestHandler = route(async (event) => {
     return json({ error: 'No valid fields to update' }, { status: 400 });
   }
 
-  await db.update(workers).set(updates).where(eq(workers.id, workerId));
+  if (isLocked(workerDeployLock(workerId))) return json({ error: 'Worker busy' }, { status: 409 });
+  db.update(workers).set(updates).where(eq(workers.id, workerId)).run();
 
   forgetWorkerInfo(workerId);
   const updated = await db.select().from(workers).where(eq(workers.id, workerId)).get();
@@ -72,6 +74,7 @@ export const DELETE: RequestHandler = route(async (event) => {
     }, { status: 409 });
   }
 
+  if (isLocked(workerDeployLock(workerId))) return json({ error: 'Worker busy' }, { status: 409 });
   db.transaction(tx => {
     tx.delete(reconcileReports).where(eq(reconcileReports.workerId, workerId)).run();
     tx.delete(workerMetrics).where(eq(workerMetrics.workerId, workerId)).run();

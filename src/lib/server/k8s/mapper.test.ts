@@ -320,3 +320,27 @@ describe('parseDeploymentBody — name and domain types', () => {
       .toBe('shop.example.com');
   });
 });
+
+describe('deployment projections', () => {
+  const manifest = JSON.stringify({kind:'Deployment', apiVersion:'apps/v1', metadata: {name:'shop', annotations:{private:'private-value'}},
+    spec:{replicas:2, template:{spec:{containers:[
+      {name:'web',image:'nginx',env:[{name:'KEY',value:'private-value'}],volumeMounts:[{name:'v',mountPath:'/data'}]},
+      {name:'helper',image:'redis',args:['private-value']}],volumes:[{name:'v', emptyDir:{}}]}}}});
+  test('retains the declared structure without leaking private content', () => {
+    const read = deploymentFor({ type:'k8s', manifest });
+    expect(read.spec.template.spec.containers).toHaveLength(2);
+    expect(read.spec.template.spec.containers[0]).toMatchObject({name:'web',volumeMounts:[{name:'v',mountPath:'/data'}]});
+    expect(JSON.stringify(read)).not.toContain('private-value');
+    expect(read.spec.replicas).toBe(2);
+  });
+  test('counts only active replicas and requires all members', () => {
+    const app = {type:'k8s', manifest, name:'shop',id:'shop',replicas:2, createdAt:new Date(), updatedAt:new Date()} as any;
+    const row = (id: string, replica: string, state='active') => ({ id, status:'running', state,
+      labels:JSON.stringify({'rudder.replica':replica,'rudder.replica.members':'2'}) });
+    const read = applicationToDeployment(app,'team',[row('1','1.1'),row('2','1.1'),row('3','1.2'),row('4','1.2','draining'),row('5','1.3','pending')]);
+    expect(read.status).toMatchObject({replicas:2, readyReplicas:1});
+    const old = applicationToDeployment(app,'team',[row('3','1.2','draining'),{id:'4',status:'stopped',state:'active'}]);
+    expect(old.status.readyReplicas).toBe(0);
+    expect(old.status.conditions[0].status).toBe('False');
+  });
+});

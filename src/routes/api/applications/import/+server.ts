@@ -10,6 +10,10 @@ import { normalizeTokenHeader, tokenHeaderNameError } from '#lib/server/oidc.ts'
 import { parseExposedPorts, serializeExposedPorts } from '#lib/server/deploy/plan.ts';
 import { IMAGE_UPDATE_INTERVAL_ERROR, parseImageUpdateInterval } from '#lib/image-update-settings.ts';
 import { RATE_LIMIT_ERROR, parseRateLimit } from '#lib/rate-limit-settings.ts';
+import { MAX_SCALE_TO_ZERO_IDLE_MINUTES, SCALE_TO_ZERO_SETTINGS_ERROR } from '#lib/scale-to-zero-policy.ts';
+import { APPSEC_RULES_ERROR, appsecRuleError, parseRuleList, serializeAppsecRules } from '#lib/server/appsec.ts';
+import { validatedNetworkPolicy, checkGeographicLocations } from '#lib/server/network-access-store.ts';
+import { k8sReplicas } from '#lib/server/kubernetes.ts';
 import { createApplicationWithQuota } from '#lib/server/quota.ts';
 
 /** A token header name from an imported file, or null if it is unusable. */
@@ -34,10 +38,10 @@ function importedReplicas(raw: unknown): number {
 }
 
 export const POST: RequestHandler = route(async (event) => {
-  const body = await event.request.json();
+  const body = await event.request.json().catch(() => null) ?? {};
   const { config, name, teamId, workerId } = body;
 
-  if (!config || !name || !teamId || !workerId) {
+  if (!config || typeof config !== 'object' || Array.isArray(config) || !name || !teamId || !workerId) {
     return json({ error: 'Missing required fields: config, name, teamId, workerId' }, { status: 400 });
   }
 
@@ -45,6 +49,26 @@ export const POST: RequestHandler = route(async (event) => {
   // it, otherwise any user could plant an app in someone else's team.
   const ctx = await requireTeam(event, teamId);
 
+  if (config.exportVersion !== undefined && config.exportVersion !== 1) {
+    return json({ error: 'Unsupported application export version.' }, { status: 400 });
+  }
+  if (config.adminNetworkPolicy != null || config.requiresAdminNetworkPolicy) {
+    return json({ error: 'This application requires an administrator network policy. Administrator policies cannot be transferred by import.' }, { status: 400 });
+  }
+  const teamNetworkPolicy = config.teamNetworkPolicy == null
+    ? null : await validatedNetworkPolicy(config.teamNetworkPolicy);
+  const idle = config.scaleToZeroIdleMinutes ?? null;
+  if (idle !== null && (!Number.isSafeInteger(idle) || idle < 1 || idle > MAX_SCALE_TO_ZERO_IDLE_MINUTES)) {
+    return json({ error: SCALE_TO_ZERO_SETTINGS_ERROR }, { status: 400 });
+  }
+  const disabled = config.appsecDisabledRules ?? [];
+  if (!Array.isArray(disabled) || disabled.some(rule => typeof rule !== 'number' && typeof rule !== 'string')) {
+    return json({ error: APPSEC_RULES_ERROR }, { status: 400 });
+  }
+  const rules = parseRuleList(disabled.join(','));
+  if (!rules || rules.length !== disabled.length || appsecRuleError(rules)) {
+    return json({ error: rules && appsecRuleError(rules) || APPSEC_RULES_ERROR }, { status: 400 });
+  }
   const autoUpdateIntervalMinutes = parseImageUpdateInterval(config.autoUpdateIntervalMinutes);
   if (autoUpdateIntervalMinutes === null) {
     return json({ error: IMAGE_UPDATE_INTERVAL_ERROR }, { status: 400 });
@@ -118,6 +142,12 @@ export const POST: RequestHandler = route(async (event) => {
     }
   }
 
+  let replicas: number;
+  try {
+    replicas = config.type === 'k8s' ? k8sReplicas(manifest) : importedReplicas(config.replicas);
+  } catch (error) {
+    return json({ error: (error as Error).message }, { status: 400 });
+  }
   const appId = crypto.randomUUID();
 
   let quota: ReturnType<typeof createApplicationWithQuota>;
@@ -127,6 +157,7 @@ export const POST: RequestHandler = route(async (event) => {
     healthcheck: config.healthcheck || null,
     exposedPorts: serializeExposedPorts(parseExposedPorts(config.exposedPorts)),
   }, async () => {
+  checkGeographicLocations(null, teamNetworkPolicy);
   quota = createApplicationWithQuota({
     id: appId,
     name,
@@ -158,7 +189,10 @@ export const POST: RequestHandler = route(async (event) => {
     oidcIdTokenHeader: importedTokenHeader(config.oidcIdTokenHeader),
     oidcAccessTokenHeader: importedTokenHeader(config.oidcAccessTokenHeader),
     healthcheck: config.healthcheck || null,
-    replicas: importedReplicas(config.replicas),
+    replicas,
+    teamNetworkPolicy,
+    appsecDisabledRules: serializeAppsecRules(rules),
+    scaleToZeroIdleMinutes: idle,
     gitRepo: config.gitRepo || null,
     gitBranch: config.gitBranch || null,
     gitDockerfile: config.gitDockerfile || null,

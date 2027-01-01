@@ -7,7 +7,7 @@ import { dirname, join } from 'path';
 import { getTableColumns, getTableName, is } from 'drizzle-orm';
 import { SQLiteTable } from 'drizzle-orm/sqlite-core';
 import { resolveDbPath, resolveMigrationsDir } from '../server/paths';
-import { applyPendingDatabaseRestore } from '../server/database-restore';
+import { acquireDatabaseGuard, applyPendingDatabaseRestore } from '../server/database-restore';
 import * as schema from './schema';
 
 // DATABASE_URL is now honoured; it was previously documented but ignored, so
@@ -24,7 +24,20 @@ if (!existsSync(dbDir)) {
 
 // A restore is staged while serving requests and applied only here, before
 // any live connection or background task can write to the replacement file.
-if (applyPendingDatabaseRestore(dbPath)) console.log('[db] Applied staged database restore.');
+// Retain the handle across hot reloads, including when a restore has been
+// staged while the development server is running. Only a fresh process applies it.
+const runtime = globalThis as typeof globalThis & { __rudderGuards?: Map<string, Database> };
+const guards = runtime.__rudderGuards ??= new Map();
+if (!guards.has(dbPath)) {
+  const guard = acquireDatabaseGuard(dbPath);
+  try {
+    if (applyPendingDatabaseRestore(dbPath)) console.log('[db] Applied staged database restore.');
+    guards.set(dbPath, guard);
+  } catch (error) {
+    guard.close(true);
+    throw error;
+  }
+}
 const sqlite = new Database(dbPath);
 // Wait briefly for a lock held by another connection instead of failing at
 // once. Only a second process contends (the instance lease stops it soon

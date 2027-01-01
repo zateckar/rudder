@@ -176,7 +176,7 @@ step_updates() {
 
   if [ -f /var/run/reboot-required ]; then
     echo "NOTE: this worker needs a reboot to finish applying updates."
-    echo "NOTE: Rudder does not reboot workers — applications are running here."
+    echo "NOTE: A restart requires explicit operator selection."
     sed 's/^/  /' /var/run/reboot-required 2>/dev/null || true
   fi
 }
@@ -770,6 +770,10 @@ systemctl daemon-reload
 systemctl enable --now rudder-netavark-cleanup.timer
 echo "Netavark cleanup timer installed (runs every 5 min)"
 
+# Parse through timer reactivation before stopping the existing fetch loop.
+# Truncated SSH input must not leave the worker with its timer disabled.
+(
+trap 'systemctl start rudder-traefik-config.timer 2>/dev/null || true' EXIT
 # Avoid racing a scheduled fetch or reporting a previous provision's result.
 systemctl stop rudder-traefik-config.timer 2>/dev/null || true
 systemctl stop rudder-traefik-config.service 2>/dev/null || true
@@ -786,14 +790,20 @@ systemctl daemon-reload
 mkdir -p /etc/rudder
 chmod 700 /etc/rudder
 
-umask 077
-cat > /etc/rudder/worker.env <<RWEOF
-WORKER_TOKEN={{WORKER_TOKEN}}
-RWEOF
-chmod 600 /etc/rudder/worker.env
-echo "{{CONFIG_ENV_B64}}" | base64 -d > /etc/rudder/traefik-config.env
-chmod 600 /etc/rudder/traefik-config.env
-umask 022
+# Prepare complete private files before replacing any live credential.
+# Routing goes last: its successful acknowledgement retires the old token.
+(
+  umask 077
+  echo 'WORKER_TOKEN={{WORKER_TOKEN}}' > /etc/rudder/worker.env.next || exit 1
+  echo "{{APPSEC_ENV_B64}}" | base64 -d > /etc/rudder/appsec-config.env.next || exit 1
+  echo "{{CONFIG_ENV_B64}}" | base64 -d > /etc/rudder/traefik-config.env.next || exit 1
+  chmod 600 /etc/rudder/worker.env.next || exit 1
+  chmod 600 /etc/rudder/appsec-config.env.next || exit 1
+  chmod 600 /etc/rudder/traefik-config.env.next || exit 1
+  mv -f /etc/rudder/worker.env.next /etc/rudder/worker.env || exit 1
+  mv -f /etc/rudder/appsec-config.env.next /etc/rudder/appsec-config.env || exit 1
+  mv -f /etc/rudder/traefik-config.env.next /etc/rudder/traefik-config.env || exit 1
+) || exit 1
 
 if /usr/local/bin/rudder-traefik-config.sh; then
   echo "Routing configuration fetched from control plane"
@@ -808,6 +818,8 @@ else
   echo "ROUTING_FETCH_STATE={\"routing_fetch_code\":0,\"routing_fetch_ok\":0,\"routing_fetch_detail\":\"no-state\"}"
 fi
 systemctl enable --now rudder-traefik-config.timer || exit 1
+trap - EXIT
+) || exit 1
 
 # CrowdSec AppSec exclusions
 
@@ -816,12 +828,6 @@ chmod +x /usr/local/bin/rudder-appsec-config.sh
 echo "{{APPSEC_CONFIG_SERVICE_B64}}" | base64 -d > /etc/systemd/system/rudder-appsec-config.service
 echo "{{APPSEC_CONFIG_TIMER_B64}}" | base64 -d > /etc/systemd/system/rudder-appsec-config.timer
 systemctl daemon-reload
-
-# Base64 for the same reason as traefik-config.env above.
-umask 077
-echo "{{APPSEC_ENV_B64}}" | base64 -d > /etc/rudder/appsec-config.env
-chmod 600 /etc/rudder/appsec-config.env
-umask 022
 
 systemctl enable --now rudder-appsec-config.timer
 # Fetched once synchronously so a worker comes up with the exclusions its

@@ -25,6 +25,7 @@ const markers = new Map<string, string>();
 const helpers = new Map<string, { id: string; intent: string }>();
 let failStop = false;
 let failMarker = false;
+let memory = 0;
 const auth = {
   user: { id: userId, username: userId, email: `${userId}@example.com`, role: 'admin', fullName: userId },
   sessionUserId: userId,
@@ -86,12 +87,19 @@ beforeAll(async () => {
       runtime.set('recreated', 'created');
       return Response.json({ Id: 'recreated', Warnings: [] });
     }
+    if (path === '/v4.0.0/libpod/containers/runtime0/update') {
+      calls.push('update:runtime0');
+      const body = await request.json() as { memory: { limit: number } };
+      if (body.memory.limit !== 1024) return new Response('unsupported', { status: 404 });
+      memory = body.memory.limit;
+      return Response.json({});
+    }
     const inspect = /^\/containers\/(runtime\d+|recreated|pending0)\/json$/.exec(path);
     if (inspect) {
       const id = inspect[1];
       return Response.json({ Id: id, Name: '/runtime-intent', State: { Running: runtime.get(id) === 'running' },
         Config: { Image: 'nginx:1.27', Env: [], Labels: {} },
-        Mounts: [], HostConfig: { RestartPolicy: { Name: 'always' } },
+        Mounts: [], HostConfig: { Memory: memory, RestartPolicy: { Name: 'always' } },
       });
     }
     const helperCall = /^\/containers\/(helper\d+)(?:\/(start|wait))?$/.exec(path);
@@ -203,7 +211,7 @@ describe('manual runtime intent', () => {
     });
   });
 
-  test('resource recreation observes a Stop completed during request parsing', async () => {
+  test('resource update observes a Stop completed during request parsing', async () => {
     expect((await appRequest('start')).status).toBe(200);
     let releaseBody!: (value: unknown) => void;
     let signalParsing!: () => void;
@@ -218,10 +226,22 @@ describe('manual runtime intent', () => {
     releaseBody({ memory: 1024 });
     const response = await pending;
     expect(response.status).toBe(200);
-    expect(calls.slice(callCount)).toEqual(['remove:runtime0', 'create']);
-    expect(runtime.get('recreated')).toBe('created');
-    expect(markers.get('recreated')).toBe('stopped');
+    expect(calls.slice(callCount)).toEqual(['update:runtime0']);
+    expect(runtime.has('recreated')).toBe(false);
+    expect(memory).toBe(1024);
+    expect(markers.get('runtime0')).toBe('stopped');
     expect((await report()).clean).toBe(true);
+  });
+
+  test('unsupported resource updates never destroy or start the original', async () => {
+    const before = calls.length;
+    const response = await recreateContainer({ params: { id: 'runtime-intent-row-0' }, locals: { auth },
+      request: { json: async () => ({ memory: 2048 }) },
+    } as any);
+    expect(response.status).toBe(502);
+    expect(calls.slice(before)).toEqual(['update:runtime0']);
+    expect(runtime.has('runtime0')).toBe(true);
+    expect(markers.get('runtime0')).toBe('stopped');
   });
 
   test('failure to persist worker intent cannot report a completed stop', async () => {
@@ -246,7 +266,7 @@ describe('manual runtime intent', () => {
       state: 'pending', createdAt: new Date(), updatedAt: new Date() });
     const result = await synchronizeWorkerRuntimePolicies(workerId);
     expect(result.failures).toEqual([]);
-    expect(markers.get('recreated')).toBe('stopped');
+    expect(markers.get('runtime0')).toBe('stopped');
     expect(markers.get('runtime1')).toBe('running');
     expect(markers.get('pending0')).toBe('stopped');
   });
@@ -257,7 +277,7 @@ describe('manual runtime intent', () => {
     expect((await containerRequest('restart')).status).toBe(409);
     expect(calls).toHaveLength(before);
     expect((await rows()).find((r) => r.id === 'runtime-intent-row-0')!.desiredStatus).toBeNull();
-    expect(markers.get('recreated')).toBe('stopped');
+    expect(markers.get('runtime0')).toBe('stopped');
   });
 });
 

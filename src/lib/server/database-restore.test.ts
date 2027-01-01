@@ -5,7 +5,7 @@ import { migrate } from 'drizzle-orm/bun-sqlite/migrator';
 import { copyFileSync, cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
-import { applyPendingDatabaseRestore, stageDatabaseRestoreStream } from './database-restore';
+import { acquireDatabaseGuard, applyPendingDatabaseRestore, stageDatabaseRestoreStream } from './database-restore';
 import { resolveMigrationsDir } from './paths';
 
 const directories: string[] = [];
@@ -111,16 +111,48 @@ describe('staged database restoration', () => {
     expect(() => applyPendingDatabaseRestore(path)).toThrow('replacement cannot be verified');
   });
 
-  test('resumes prepared replacement without overwriting its recovery snapshot', async () => {
+  test('preserves prior recovery and late commits on prepared retry', async () => {
     const { path, live, bytes } = fixture(); live.close(true);
     await stageDatabaseRestore(path, bytes);
     copyFileSync(path, `${path}.pre-restore`);
     const marker = `${path}.restore-pending.json`;
     const journal = JSON.parse(readFileSync(marker, 'utf8')); journal.phase = 'prepared';
     writeFileSync(marker, JSON.stringify(journal));
+    const late = new Database(path);
+    late.run("INSERT INTO teams (id,name,slug,created_at,updated_at) VALUES ('late','late','late',0,0)");
+    late.close(true);
     expect(applyPendingDatabaseRestore(path)).toBe(true);
     expect(ids(path)).toEqual([{ id: 'backup' }]);
-    expect(ids(`${path}.pre-restore`)).toEqual([{ id: 'backup' }, { id: 'latest' }]);
+    expect(ids(`${path}.pre-restore`)).toEqual([{ id: 'backup' }, { id: 'late' }, { id: 'latest' }]);
+    const earlier = readdirSync(dirname(path)).find(name => name.includes('.pre-restore.prior-'));
+    expect(ids(join(dirname(path), earlier!))).toEqual([{ id: 'backup' }, { id: 'latest' }]);
+  });
+
+  test('an open WAL connection blocks replacement before creating the prepared journal', async () => {
+    const { path, live, bytes } = fixture();
+    try {
+      await stageDatabaseRestore(path, bytes);
+      expect(() => applyPendingDatabaseRestore(path)).toThrow();
+      expect(JSON.parse(readFileSync(path + '.restore-pending.json','utf8')).phase).toBe('staged');
+      live.run("INSERT INTO teams (id,name,slug,created_at,updated_at) VALUES ('late','late','late',0,0)");
+    } finally { live.close(true); }
+    expect(applyPendingDatabaseRestore(path)).toBe(true);
+    expect(ids(path + '.pre-restore')).toContainEqual({ id: 'late' });
+  });
+
+  test('competing startup cannot prepare a restore while the instance guard is held', async () => {
+    const { path, live, bytes } = fixture();
+    const guard = acquireDatabaseGuard(path);
+    try {
+      await stageDatabaseRestore(path, bytes);
+      const child = Bun.spawnSync([process.execPath, '-e',
+        "import { acquireDatabaseGuard } from './src/lib/server/database-restore'; acquireDatabaseGuard(process.env.TEST_PATH)"],
+        { env: { ...process.env, TEST_PATH: path } });
+      expect(child.exitCode).not.toBe(0);
+      expect(child.stderr.toString()).toContain('exclusive database guard');
+      expect(JSON.parse(readFileSync(path + '.restore-pending.json','utf8')).phase).toBe('staged');
+    } finally { live.close(true); guard.close(true); }
+    acquireDatabaseGuard(path).close(true);
   });
 
   test('keeps the journal and candidate intact when post-migration validation fails', async () => {
@@ -164,6 +196,17 @@ describe('staged database restoration', () => {
     expect(applyPendingDatabaseRestore(path)).toBe(true);
     expect(ids(`${path}.pre-restore`)).toEqual([{ id: 'backup' }, { id: 'latest' }]);
     expect(existsSync(marker)).toBe(false);
+  });
+
+  test('restoring a fresh backup drops the source process lease', async () => {
+    const { path, live } = fixture();
+    live.run('INSERT INTO instance_lease VALUES (1, ?, ?, 1, ?)', ['other', 'backup-host', Date.now()]);
+    live.close(true);
+    await stageDatabaseRestore(path, readFileSync(path));
+    expect(applyPendingDatabaseRestore(path)).toBe(true);
+    const restored = new Database(path);
+    try { expect(restored.query('SELECT * FROM instance_lease').all()).toEqual([]); }
+    finally { restored.close(true); }
   });
 
   test('rejects journal paths outside the database directory', async () => {

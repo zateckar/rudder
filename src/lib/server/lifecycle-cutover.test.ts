@@ -4,7 +4,7 @@ import { db, sqlite } from '#lib/db/index.ts';
 import { applicationOperations, applications, containers, deployments, workers } from '#lib/db/schema.ts';
 import { desc, eq } from 'drizzle-orm';
 import { commitGenerationCutover, revertGenerationCutover, revertRetainedGenerationCutover } from './lifecycle-cutover';
-import { executeApplicationDeploy, executeFastRollback, replicasOfRetainedGeneration, sweepExpiredGenerations, sweepInterruptedGenerations } from './deploy';
+import { fastRollbackTargets, executeApplicationDeploy, executeFastRollback, replicasOfRetainedGeneration, sweepExpiredGenerations, sweepInterruptedGenerations } from './deploy';
 import { withLock, workerDeployLock } from './locks';
 import { recoverInterruptedDeploymentHistory } from './recover';
 import { rollbackToDeployment } from './rollback';
@@ -18,6 +18,7 @@ const nextId = crypto.randomUUID();
 const deployId = crypto.randomUUID();
 const removed: string[] = [];
 const started: string[] = [];
+let created = 0;
 let refuseStart = false;
 let refuseRemove = false;
 const server = Bun.serve({ port: 0, async fetch(request) {
@@ -29,9 +30,9 @@ const server = Bun.serve({ port: 0, async fetch(request) {
   if (path === '/containers/create') {
     const body = await request.json() as { Labels?: Record<string, string> };
     const helper = body.Labels?.['rudder.role'] === 'volume-helper';
-    return Response.json({ Id: helper ? 'intent-helper' : 'bare-created-runtime', Warnings: [] });
+    return Response.json({ Id: helper ? 'intent-helper' : created++ === 0 ? 'bare-created-runtime' : 'bare-created-runtime-' + created, Warnings: [] });
   }
-  if (path === '/containers/bare-created-runtime/json') return Response.json({ Id: 'bare-created-runtime', State: { Running: true, Health: { Status: 'healthy' } } });
+  if (/^\/containers\/bare-created-runtime(?:-\d+)?\/json$/.test(path)) return Response.json({ Id: path.split('/')[2], State: { Running: true, Health: { Status: 'healthy' } } });
   if (path === '/containers/intent-helper/wait') return Response.json({ StatusCode: 0 });
   if (path.endsWith('/logs')) return new Response('');
   if (path.endsWith('/start')) {
@@ -71,6 +72,7 @@ beforeEach(() => {
   db.update(workers).set({ configAppliedHash: 'old-ack' }).where(eq(workers.id, workerId)).run();
   removed.length = 0;
   started.length = 0;
+  created = 0;
   refuseStart = false;
   refuseRemove = false;
 });
@@ -314,6 +316,50 @@ volumes:
     await expect(executeApplicationDeploy(appId)).rejects.toThrow('Could not remove previous container old');
     expect(row(oldId)).toBeDefined();
     expect(started).toEqual([]);
+  });
+});
+
+describe('historical capacity', () => {
+  test('partially deleted retained membership is not offered for fast rollback', async () => {
+    db.update(containers).set({ state: 'draining', retainedAt: new Date() }).where(eq(containers.id, nextId)).run();
+    expect(await fastRollbackTargets(appId)).toContain(deployId);
+    db.update(deployments).set({ planSnapshot: { version: 1, type: 'compose', containerCount: 2,
+      replicas: 1, restartPolicy: 'always', healthcheck: null, exposedPorts: null } }).where(eq(deployments.id, deployId)).run();
+    expect(await fastRollbackTargets(appId)).not.toContain(deployId);
+  });
+
+  test('an expired generation restores the recorded replica count and health settings', async () => {
+    const manifest = JSON.stringify({ image: 'nginx:1.27' });
+    db.update(applications).set({ type: 'single', manifest, replicas: 1, healthcheck: 'changed' })
+      .where(eq(applications.id, appId)).run();
+    const app = db.select().from(applications).where(eq(applications.id, appId)).get()!;
+    const planSnapshot = { version: 1, type: 'single', replicas: 3, containerCount: 3,
+      healthcheck: null, restartPolicy: 'unless-stopped', exposedPorts: null } as const;
+    db.update(deployments).set({ status: 'succeeded', manifest, planSnapshot })
+      .where(eq(deployments.id, deployId)).run();
+    db.delete(containers).where(eq(containers.applicationId, appId)).run();
+    await acknowledgeRoutes(workerId);
+    expect(await rollbackToDeployment(app, deployId, null)).toMatchObject({ success: true });
+    expect(created).toBe(3);
+    expect(db.select().from(applications).where(eq(applications.id, appId)).get())
+      .toMatchObject({ replicas: 3, healthcheck: null, restartPolicy: 'unless-stopped' });
+    expect(db.select().from(deployments).where(eq(deployments.applicationId, appId))
+      .orderBy(desc(deployments.version)).get()!.planSnapshot).toEqual(planSnapshot);
+  });
+
+  test('scaling YAML creates every member and records the actual plan', async () => {
+    const manifest = 'apiVersion: apps/v1\nkind: Deployment\nmetadata: {name: web}\nspec:\n  template:\n    spec:\n      containers: [{name: web, image: nginx}, {name: helper, image: redis}]';
+    db.update(applications).set({ type: 'k8s', manifest }).where(eq(applications.id, appId)).run();
+    db.delete(containers).where(eq(containers.applicationId, appId)).run();
+    await acknowledgeRoutes(workerId);
+    expect(await executeApplicationDeploy(appId, null, { replicas: 3 })).toMatchObject({ success: true });
+    const deployed = db.select().from(containers).where(eq(containers.applicationId, appId)).all();
+    expect(new Set(deployed.map(row => row.containerId)).size).toBe(6);
+    expect(new Set(deployed.map(row => JSON.parse(row.labels!)['rudder.replica'])).size).toBe(3);
+    const latest = db.select().from(deployments).where(eq(deployments.applicationId, appId))
+      .orderBy(desc(deployments.version)).get()!;
+    expect(latest.planSnapshot).toMatchObject({ replicas: 3, containerCount: 6 });
+    expect(JSON.parse(latest.manifest!).spec.replicas).toBe(3);
   });
 });
 

@@ -83,7 +83,17 @@ function buildSharedKeyAuth(
   return `SharedKey ${account}:${signature}`;
 }
 
+let uploading = false;
+const TRANSFER_TIMEOUT_MS = 30 * 60_000;
+
 export async function performBackup(): Promise<{ success: boolean; message: string }> {
+  if (uploading) return { success: false, message: 'A backup is already in progress.' };
+  uploading = true;
+  try { return await uploadSnapshot(); }
+  finally { uploading = false; }
+}
+
+async function uploadSnapshot() {
   const config = getConfig();
 
   if (!config) {
@@ -106,16 +116,15 @@ export async function performBackup(): Promise<{ success: boolean; message: stri
   // Stage a snapshot to upload from. The snapshot is a full copy of the database,
   // so the directory is private to this process. The mode is applied after
   // creation too, because mkdir ignores it for a directory that already exists.
-  if (!existsSync(TEMP_DIR)) {
-    mkdirSync(TEMP_DIR, { recursive: true, mode: 0o700 });
-  }
-  chmodSync(TEMP_DIR, 0o700);
-
   const now = new Date();
-  const blobName = `rudder-backup-${formatDate(now)}.db`;
+  // Numeric nonce keeps existing restore name validation compatible.
+  const nonce = BigInt('0x' + crypto.randomUUID().replaceAll('-', ''));
+  const blobName = `rudder-backup-${formatDate(now)}-${nonce}.db`;
   const tempPath = join(TEMP_DIR, blobName);
 
   try {
+    mkdirSync(TEMP_DIR, { recursive: true, mode: 0o700 });
+    chmodSync(TEMP_DIR, 0o700);
     // `VACUUM INTO`, not `copyFileSync`.
     //
     // The database runs in WAL mode (see #lib/db), so committed transactions
@@ -132,13 +141,6 @@ export async function performBackup(): Promise<{ success: boolean; message: stri
     // VACUUM INTO creates the file with the process umask, so it is made private
     // explicitly as well as through the directory.
     chmodSync(tempPath, 0o600);
-  } catch (e: any) {
-    const msg = 'Failed to snapshot database: ' + e.message;
-    await updateStatus('failed: ' + msg);
-    return { success: false, message: msg };
-  }
-
-  try {
     // Streamed from disk rather than read into memory: a database can be large,
     // and the whole copy used to be held in the heap for the duration of the
     // upload. Only the length is needed up front, for the signature and the
@@ -169,6 +171,7 @@ export async function performBackup(): Promise<{ success: boolean; message: stri
     const url = `https://${account}.blob.core.windows.net${path}`;
 
     const response = await fetch(url, {
+      signal: AbortSignal.timeout(TRANSFER_TIMEOUT_MS),
       method: 'PUT',
       headers: {
         'Content-Type': contentType,
@@ -227,58 +230,31 @@ export async function listBackups(): Promise<{ name: string; size: number; lastM
 
   const account = config.storageAccountName;
   const container = config.containerName;
-  const date = azureDate();
-
-  const queryParams = 'restype=container&comp=list&prefix=rudder-backup-';
-
-  const msHeaders: Record<string, string> = {
-    'x-ms-date': date,
-    'x-ms-version': AZURE_API_VERSION,
-  };
-
-  // For list blobs, CanonicalizedResource includes query params
-  const canonicalHeaders = Object.entries(msHeaders)
-    .filter(([k]) => k.startsWith('x-ms-'))
-    .sort(([a], [b]) => a.localeCompare(b))
-    .map(([k, v]) => `${k}:${v}`)
-    .join('\n');
-
-  const stringToSign = [
-    'GET',   // VERB
-    '',      // Content-Encoding
-    '',      // Content-Language
-    '',      // Content-Length
-    '',      // Content-MD5
-    '',      // Content-Type
-    '',      // Date
-    '',      // If-Modified-Since
-    '',      // If-Match
-    '',      // If-None-Match
-    '',      // If-Unmodified-Since
-    '',      // Range
-    canonicalHeaders,
-    `/${account}/${container}\ncomp:list\nprefix:rudder-backup-\nrestype:container`,
-  ].join('\n');
-
-  const key = Buffer.from(accessKey, 'base64');
-  const signature = createHmac('sha256', key).update(stringToSign, 'utf8').digest('base64');
-  const auth = `SharedKey ${account}:${signature}`;
-
-  const url = `https://${account}.blob.core.windows.net/${container}?${queryParams}`;
-
+  const seen = new Set<string>();
+  const blobs: ReturnType<typeof parseListBlobsXml> = [];
+  let marker = '';
+  const signal = AbortSignal.timeout(60_000);
   try {
-    const response = await fetch(url, {
-      method: 'GET',
-      headers: {
-        'Authorization': auth,
-        ...msHeaders,
-      },
-    });
-
-    if (!response.ok) throw new Error(`Azure list failed (${response.status})`);
-
-    const xml = await response.text();
-    return parseListBlobsXml(xml);
+    do {
+      const headers = { 'x-ms-date': azureDate(), 'x-ms-version': AZURE_API_VERSION };
+      const params = new URLSearchParams({ restype: 'container', comp: 'list', prefix: 'rudder-backup-' });
+      if (marker) params.set('marker', marker);
+      // Shared Key signs decoded query values in alphabetical key order.
+      const resource = '/' + container + [...params.keys()].sort().map(key => '\n' + key + ':' + params.get(key)).join('');
+      const auth = buildSharedKeyAuth('GET', account, accessKey, resource, headers, 0, '');
+      const url = `https://${account}.blob.core.windows.net/${container}?${params}`;
+      const response = await fetch(url, { method: 'GET', signal, headers: { Authorization: auth, ...headers } });
+      if (!response.ok) throw new Error(`Azure list failed (${response.status})`);
+      const xml = await response.text();
+      blobs.push(...parseListBlobsXml(xml));
+      const next = /<NextMarker\s*(?:\/>|>([^<]*)<\/NextMarker>)/.exec(xml);
+      if (!next && xml.includes('<NextMarker')) throw new Error('Malformed Azure continuation marker');
+      marker = (next?.[1] ?? '').replaceAll('&lt;', '<').replaceAll('&gt;', '>')
+        .replaceAll('&quot;', '"').replaceAll('&apos;', "'").replaceAll('&amp;', '&');
+      if (marker && seen.has(marker)) throw new Error('Repeated Azure continuation marker');
+      seen.add(marker);
+    } while (marker);
+    return blobs.sort((a, b) => Date.parse(b.lastModified) - Date.parse(a.lastModified));
   } catch (error) {
     throw new Error(`Could not list Azure backups: ${(error as Error).message}`);
   }
@@ -304,8 +280,6 @@ function parseListBlobsXml(xml: string): { name: string; size: number; lastModif
       });
     }
   }
-  // Sort newest first
-  blobs.sort((a, b) => new Date(b.lastModified).getTime() - new Date(a.lastModified).getTime());
   return blobs;
 }
 
@@ -357,6 +331,7 @@ export async function restoreBackup(blobName: string): Promise<{ success: boolea
 
   try {
     const response = await fetch(url, {
+      signal: AbortSignal.timeout(TRANSFER_TIMEOUT_MS),
       method: 'GET',
       headers: {
         'Authorization': auth,

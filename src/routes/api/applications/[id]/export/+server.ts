@@ -1,7 +1,5 @@
 import { json } from '@sveltejs/kit';
-import { db } from '#lib/db/index.ts';
-import { applications } from '#lib/db/schema.ts';
-import { eq } from 'drizzle-orm';
+import { parseAppsecRules } from '#lib/server/appsec.ts';
 import { canAccessApplication } from '#lib/server/auth.ts';
 
 export async function GET({ params, cookies }: { params: { id: string }; cookies: any }) {
@@ -39,7 +37,25 @@ export async function GET({ params, cookies }: { params: { id: string }; cookies
     }
   }
 
+  // A Git URL can itself carry credentials. Refuse an ambiguous template
+  // instead of exporting the secret or turning a build into an image pull.
+  if (app.gitRepo && app.gitRepo.includes('://')) {
+    try {
+      const url = new URL(app.gitRepo);
+      if (url.password || (url.username && url.protocol !== 'ssh:') || url.search || url.hash) {
+        return json({ error: 'Remove embedded Git credentials, query and fragment before exporting.' }, { status: 409 });
+      }
+    } catch {
+      return json({ error: 'Correct the Git URL before exporting.' }, { status: 409 });
+    }
+  }
+
   const config = {
+    exportVersion: 1,
+    teamNetworkPolicy: app.teamNetworkPolicy,
+    requiresAdminNetworkPolicy: app.adminNetworkPolicy != null,
+    appsecDisabledRules: parseAppsecRules(app.appsecDisabledRules),
+    scaleToZeroIdleMinutes: app.scaleToZeroIdleMinutes,
     name: app.name,
     description: app.description,
     type: app.type,

@@ -11,6 +11,7 @@
  * Authorization is the caller's job: `application` must already be one the
  * caller may act on.
  */
+import { historicalConfiguration } from './deploy/snapshot';
 import { db } from '#lib/db/index.ts';
 import { applications, deployments } from '#lib/db/schema.ts';
 import { eq } from 'drizzle-orm';
@@ -53,6 +54,10 @@ export async function rollbackToDeployment(
     return { success: false, statusCode: 409, message: 'Only a deployment that was live can be rolled back to' };
   }
 
+  if (source.planSnapshot && source.planSnapshot.type !== application.type) {
+    return { success: false, statusCode: 409, message: 'Deployment format changed. Restore the original format before rollback.' };
+  }
+
   // A retained generation is the fast path. Both paths take the worker lock
   // before they can change the application or write deployment history.
   try {
@@ -67,13 +72,14 @@ export async function rollbackToDeployment(
     const result = await executeApplicationDeploy(application.id, userId, {
       pinnedDigests: source.imageDigest,
       rollback: {
-        configuration: { manifest: source.manifest, environment: source.environment, volumes: source.volumes },
+        configuration: historicalConfiguration(source, application.type),
         teamId: application.teamId,
       },
       reportProgress,
     });
     if (!result.success) return result;
-    return { ...result, message: `Rolled back to version ${source.version}` };
+    return { ...result, message: `Rolled back to version ${source.version}` +
+      (!source.planSnapshot && application.type === 'single' ? '. Legacy history has no replica count. Kept the current count.' : '') };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     return { success: false, statusCode: 500, message, deploymentId: (error as DeployFailure | null)?.deploymentId };

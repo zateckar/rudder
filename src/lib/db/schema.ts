@@ -147,6 +147,11 @@ export const workers = sqliteTable('workers', {
   configFetchAttemptAt: integer('config_fetch_attempt_at', { mode: 'timestamp' }),
 });
 
+export const workerConfigCandidates = sqliteTable('worker_config_candidates', {
+  workerId: text('worker_id').primaryKey().references(() => workers.id, { onDelete: 'cascade' }),
+  token: text('token').notNull(),
+});
+
 export const applications = sqliteTable('applications', {
   id: text('id').primaryKey(),
   /** Operator intent, independent of the statuses refreshed from Podman. */
@@ -575,6 +580,15 @@ export const writerTransfers = sqliteTable('writer_transfers', {
 });
 
 export const deployments = sqliteTable('deployments', {
+  planSnapshot: text('plan_snapshot', { mode: 'json' }).$type<{
+    version: 1;
+    containerCount: number;
+    type: 'single' | 'compose' | 'k8s';
+    replicas: number;
+    restartPolicy: 'no' | 'on-failure' | 'always' | 'unless-stopped';
+    healthcheck: string | null;
+    exposedPorts: string | null;
+  }>(),
   // Physical names survive manifest edits and registry renames.
   namedVolumes: text('named_volumes', { mode: 'json' }).$type<string[]>(),
   id: text('id').primaryKey(),
@@ -706,6 +720,9 @@ export const alertRules = sqliteTable('alert_rules', {
 
 /** Alert history */
 export const alertEvents = sqliteTable('alert_events', {
+  deliveryChannelId: text('delivery_channel_id'),
+  deliveryAttempts: integer('delivery_attempts'),
+  deliveryDueAt: integer('delivery_due_at', { mode: 'timestamp_ms' }),
   id: text('id').primaryKey(),
   ruleId: text('rule_id').references(() => alertRules.id),
   resourceType: text('resource_type').notNull(),
@@ -717,6 +734,7 @@ export const alertEvents = sqliteTable('alert_events', {
   acknowledged: integer('acknowledged', { mode: 'boolean' }).notNull().default(false),
   createdAt: integer('created_at', { mode: 'timestamp' }).notNull(),
 }, () => [
+  index('alert_events_delivery_idx').on(sql`delivery_due_at`),
   index('alert_events_created_idx').on(sql`created_at DESC`),
 ]);
 

@@ -2,8 +2,8 @@
 import { json } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
 import { db } from '#lib/db/index.ts';
-import { notificationChannels, alertRules } from '#lib/db/schema.ts';
-import { eq } from 'drizzle-orm';
+import { notificationChannels, alertRules, alertEvents } from '#lib/db/schema.ts';
+import { and, eq, isNotNull } from 'drizzle-orm';
 import { requireAdminUser, route } from '#lib/server/auth.ts';
 import { channelConfigError, channelTypeError } from '#lib/server/notifications.ts';
 
@@ -51,7 +51,14 @@ export const PATCH: RequestHandler = route(async ({ params, request, locals }) =
     if (configError) return json({ error: configError }, { status: 400 });
   }
 
-  await db.update(notificationChannels).set(updates).where(eq(notificationChannels.id, id));
+  db.transaction(tx => {
+    tx.update(notificationChannels).set(updates).where(eq(notificationChannels.id, id)).run();
+    if (body.type !== undefined || body.config !== undefined || body.enabled === false) {
+      tx.update(alertEvents).set({ deliveryDueAt: null }).where(and(
+        eq(alertEvents.deliveryChannelId, id), isNotNull(alertEvents.deliveryDueAt),
+      )).run();
+    }
+  });
 
   return json({ success: true });
 });

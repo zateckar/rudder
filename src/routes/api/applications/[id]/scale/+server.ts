@@ -14,15 +14,15 @@ export async function PATCH({ params, request, cookies }: { params: { id: string
 
   const { application: app } = access;
 
-  const body = await request.json();
-  const replicas = body.replicas;
+  const body = await request.json().catch(() => null);
+  const replicas = body?.replicas;
 
   if (typeof replicas !== 'number' || replicas < 1 || replicas > 10 || !Number.isInteger(replicas)) {
     return json({ error: 'Replicas must be an integer between 1 and 10' }, { status: 400 });
   }
 
-  if (app.type !== 'single') {
-    return json({ error: 'Scaling replicas is only supported for single container applications' }, { status: 400 });
+  if (app.type !== 'single' && app.type !== 'k8s') {
+    return json({ error: 'Scale requires a single container or one Kubernetes Deployment' }, { status: 400 });
   }
 
   // Validate the requested plan under the deployment locks before saving it.

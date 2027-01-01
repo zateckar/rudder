@@ -3,7 +3,7 @@ import type { RequestHandler } from './$types';
 import { db } from '#lib/db/index.ts';
 import { workers } from '#lib/db/schema.ts';
 import { eq } from 'drizzle-orm';
-import { authenticateWorker } from '#lib/server/worker-token.ts';
+import { authenticateWorker, presentedToken, promoteAcknowledgedToken, workerCredentialMatches } from '#lib/server/worker-token.ts';
 import { acknowledgeRoutingSnapshot, routingSnapshot } from '#lib/server/routing-convergence.ts';
 
 /** Fetch telemetry says only that a response was served, never that routes were installed. */
@@ -34,7 +34,14 @@ export const POST: RequestHandler = async ({ params, request, setHeaders }) => {
   if (typeof hash !== 'string' || !/^[0-9a-f]{64}$/.test(hash)) return json({ error: 'Invalid content hash' }, { status: 400 });
   try {
     const snapshot = await routingSnapshot(worker.id);
-    if (hash !== snapshot.hash || !acknowledgeRoutingSnapshot(worker.id, snapshot)) {
+    // Rotation can complete while the body and routing snapshot are read.
+    const token = presentedToken(request);
+    if (!workerCredentialMatches(worker.id, token)) return json({ error: 'Unauthorized' }, { status: 401 });
+    if (hash !== snapshot.hash || !db.transaction(() => {
+      if (!acknowledgeRoutingSnapshot(worker.id, snapshot)) return false;
+      promoteAcknowledgedToken(worker.id, token);
+      return true;
+    })) {
       return json({ error: 'Routing configuration changed; fetch and verify again' }, { status: 409 });
     }
     return json({ acknowledged: hash });

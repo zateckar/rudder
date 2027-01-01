@@ -7,9 +7,9 @@ Container orchestration platform built with SvelteKit, Drizzle ORM, and SQLite. 
 ### Core
 - **Application deployment** -- single container, Docker Compose, and Kubernetes manifests
 - **Worker provisioning** -- automated SSH-based setup of Podman, Traefik, CrowdSec, and an nftables host firewall
-- **Container management** -- start, stop, restart, resource limits, scaling (replicas). A new image is picked up by redeploying the application, which pulls the tag fresh and switches traffic over once the new version is healthy
+- **Container management** -- start, stop, restart, resource limits, scaling (replicas). Resource edits require an in-place Podman update and verified limits. An unconfirmed update can keep quota reserved. A new image is picked up by redeploying the application, which pulls the tag fresh and switches traffic over once the new version is healthy
 - **Container logs** -- searchable, filterable, downloadable log viewer with line-level highlighting
-- **Container terminal** -- xterm.js WebSocket terminal for container exec and host SSH
+- **Container terminal** -- xterm.js WebSocket terminal for container exec and host SSH. Host commands run in order. Ctrl+C clears queued commands and stops waiting. A remote command may continue
 - **Health checks** -- configurable container health checks with status display
 - **Image management** -- list, pull, and remove images on workers
 - **Network management** -- create, list, and delete Podman networks on workers
@@ -24,7 +24,7 @@ Container orchestration platform built with SvelteKit, Drizzle ORM, and SQLite. 
 - **Deploy webhooks** -- per-application webhook tokens for GitHub Actions, GitLab CI, etc.
 - **Application scaling** -- run multiple replicas with Traefik load balancing
 - **Multi-container applications** -- a compose or Kubernetes manifest with several services is one application: one network, one page, and deploy/stop/restart act on all of it
-- **Config export/import** -- export application configuration as JSON, import on any instance
+- **Config export/import** -- transfer application settings, including team network rules, AppSec and idle settings. Supply secret values separately. Admin-managed policy cannot be imported
 - **Drift detection** -- every collection cycle diffs what should be running against what is, and reports containers that are absent, out of date, failing their health check, or unaccounted for. Reporting only: nothing is corrected automatically, and containers Rudder does not own are never touched (see [Reconciliation](#reconciliation))
 - **Container adoption** -- containers already on a worker are offered for adoption on its Containers tab, and become applications when an operator confirms which ones and which team owns them
 
@@ -50,7 +50,7 @@ Container orchestration platform built with SvelteKit, Drizzle ORM, and SQLite. 
 - **Per-application HTTP telemetry** -- Traefik's Prometheus metrics, labelled by router and service, scrapeable at `https://metrics.<base-domain>/prometheus/metrics` behind the same mTLS as the Podman API
 - **Patch state** -- pending updates, pending *security* updates and `reboot-required` reported per worker and usable as alert thresholds
 - **Notification channels** -- webhook, Slack, email (configurable)
-- **Alert rules** -- configurable thresholds on any metric with automatic notifications
+- **Alert rules** -- configurable thresholds with up to three delivery attempts per event. An interrupted send can result in duplicate notifications
 - **Availability timeline** -- 24-hour worker uptime visualization
 
 ### Administration
@@ -76,6 +76,8 @@ Container orchestration platform built with SvelteKit, Drizzle ORM, and SQLite. 
 bun install
 bun run dev
 ```
+
+Use `bun run test` to run the application and script suites. It selects explicit paths so nested release checkouts cannot supply duplicate fixtures.
 
 On first start the app creates the database, runs all migrations, and bootstraps a default admin account:
 
@@ -162,13 +164,24 @@ So: **do not scale the deployment past one replica**, and do not run two
 containers against the same data volume. The Kubernetes manifest below sets
 `replicas: 1` and `strategy: Recreate` deliberately.
 
-Rudder enforces this at startup. It holds a lease in its database and renews
-it every 15 seconds. A second process using the same database logs which host
-and PID holds the lease and exits. The lease is released on a clean exit.
+Stop the previous release before upgrading. Rudder locks a sibling SQLite
+file (`.instance-lock`) before applying a restore or migration and holds it
+until exit. Mount the database directory on storage that supports SQLite
+locking. Do not remove the lock file while Rudder is running. A competing
+process exits before opening the application database.
+
+Rudder also renews a database lease every 15 seconds and exits if renewal
+keeps failing for 60 seconds. A clean exit releases the lease.
 After a crash, a process on the same host, including a restarted container,
 takes over at once. A process on another host waits until the lease is 60
 seconds old, so a pod rescheduled after a node failure may restart a few times
 before it starts. A process that loses its lease to another also exits.
+
+Before a database restore, Rudder saves the current state in `.pre-restore`.
+If an interrupted restore resumes after more writes, check for earlier
+copies named `.pre-restore.prior-*` too. Protect these like the database.
+Manual and scheduled Azure backups share one upload slot. Retry a busy
+request after the current upload finishes.
 
 ### Kubernetes
 
@@ -333,8 +346,13 @@ match the release checksums.
 - Re-provisioning a worker installs pending security updates and writes
   Rudder's own unattended-upgrades policy, adding the `${distro}-updates` pocket
   — without it podman, which lives in `universe`, is never upgraded at all.
-  Rudder never reboots a worker: it reports `reboot_required` instead, so the
-  reboot is scheduled by someone who knows what is running there
+  Select **Restart worker VM after provisioning** for a planned outage. This
+  interrupts every application on the VM, even if no update needs a restart.
+  The option defaults off each time and works independently of package updates.
+  Rudder checks for a new boot ID and active worker services for up to five
+  minutes. It reports incomplete recovery separately if tracked containers
+  or a fresh routing acknowledgement are missing. Verify application health
+  separately before ending maintenance.
 - Traefik and CrowdSec images are pinned to a version in this repository and
   resolved to a digest at provisioning time, so a re-provision run for an
   unrelated reason cannot move Traefik to a new major version
@@ -489,7 +507,10 @@ superseded containers stopped but present for N minutes. While that window is
 open, the deployment history marks that version *Rollback (instant)* and
 restoring it restarts those containers rather than pulling and recreating —
 traffic is back on the old version in about the configured poll interval.
-Outside the window rollback still works, as a full redeploy from the manifest.
+Outside the window rollback uses a full redeploy from the manifest.
+New history records retain the deployment plan, including replica count.
+For older single-container deployments without a recorded plan, a full
+redeploy uses the current replica count. Check capacity after rollback.
 The application page distinguishes the two before you commit, because the
 difference is minutes and you find out during an incident.
 
@@ -814,6 +835,17 @@ nowhere at all.
 ## kubectl Integration
 
 Rudder exposes a Kubernetes-compatible API at `/k8s/` that lets you manage deployments with standard `kubectl` commands.
+
+Scaling accepts 1–10 replicas for a single-container application or one
+Kubernetes Deployment. Deploy Pods and multiple workloads from their
+manifests. Scaling refuses shared writable host paths and claims. Each
+replica counts as ready only when all its active containers are running.
+Retained generations do not contribute to readiness.
+
+Deployment reads can conceal environment values. Keep the original manifest
+for edits. Use a merge patch for partial changes. JSON merge patch replaces
+arrays in full. Rudder rejects unsupported patches and unsafe replacements
+of projected manifests.
 
 ### Supported Commands
 

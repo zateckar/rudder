@@ -1,3 +1,4 @@
+import { k8sReplicas } from './kubernetes';
 import { inArray } from 'drizzle-orm';
 import { db } from '#lib/db/index.ts';
 import { type applications, volumes } from '#lib/db/schema.ts';
@@ -91,6 +92,11 @@ export function applicationSettings(
   }
 
   const replicas = value('replicas');
+  let count = replicas ? Math.max(1, Math.min(10, parseInt(replicas) || 1)) : (current?.replicas ?? 1);
+  if (type === 'k8s') {
+    try { count = k8sReplicas(manifest); }
+    catch (error) { return error instanceof Error ? error.message : 'Invalid Kubernetes manifest'; }
+  }
   return {
     description: value('description') || null,
     restartPolicy: (value('restartPolicy') || 'always') as Application['restartPolicy'],
@@ -102,7 +108,7 @@ export function applicationSettings(
     manifest: single?.manifest ?? manifest,
     environment: single?.environment ?? current?.environment ?? null,
     volumes: single?.volumes ?? current?.volumes ?? null,
-    replicas: replicas ? Math.max(1, Math.min(10, parseInt(replicas) || 1)) : (current?.replicas ?? 1),
+    replicas: count,
     healthcheck: readHealthcheck(form.get('healthcheck'), current?.healthcheck),
     rateLimitAvg: parseInt(value('rateLimitAvg')) || null,
     rateLimitBurst: parseInt(value('rateLimitBurst')) || null,

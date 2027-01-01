@@ -1070,6 +1070,18 @@ export class PodmanClient {
     });
   }
 
+  /** Native Podman update takes OCI LinuxResources. Never emulate this with
+   * remove/create on a worker that does not implement the method. */
+  async updateResources(id: string, limits: { memory?: number; cpuQuota?: number; cpuPeriod?: number }): Promise<void> {
+    await this.request(`/v4.0.0/libpod/containers/${encodeURIComponent(id)}/update`, {
+      method: 'POST',
+      body: JSON.stringify({
+        memory: limits.memory === undefined ? undefined : { limit: limits.memory },
+        cpu: limits.cpuQuota === undefined ? undefined : { quota: limits.cpuQuota, period: limits.cpuPeriod },
+      }),
+    });
+  }
+
   async startContainer(id: string): Promise<void> {
     await this.request(`/containers/${id}/start`, { method: 'POST' });
   }

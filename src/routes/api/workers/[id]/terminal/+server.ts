@@ -23,6 +23,6 @@ export const POST: RequestHandler = route(async (event) => {
     privateKey,
   };
 
-  const result = await executeSSHCommand(sshConfig, command);
+  const result = await executeSSHCommand(sshConfig, command, undefined, undefined, event.request.signal);
   return json({ stdout: result.stdout, stderr: result.stderr, exitCode: result.exitCode });
 });

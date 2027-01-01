@@ -170,6 +170,18 @@ test('denied scale preserves replicas and existing containers', async () => {
   db.delete(containers).where(eq(containers.id, oldRow)).run();
 });
 
+test('the REST scale endpoint admits the full Kubernetes plan before saving', async () => {
+  const manifest = JSON.stringify({ apiVersion: 'apps/v1', kind: 'Deployment', metadata: { name: 'quota' },
+    spec: { template: { spec: { containers: [{ name: 'web', image: 'nginx' }, { name: 'aux', image: 'redis' }] } } } });
+  const id = app({ type: 'k8s', manifest });
+  setQuota({ maxContainers: 5 });
+  await acknowledgeRoutes(workerIds[0]);
+  const response = await scaleApplication({ params: { id }, cookies, request: request({ replicas: 3 }) });
+  expect(response.status).toBe(403);
+  expect(db.select().from(applications).where(eq(applications.id, id)).get()).toMatchObject({ manifest, replicas: 1 });
+  expect(calls).toEqual([]);
+});
+
 test('CPU and memory quotas use every actual replica limit and refuse missing limits', async () => {
   const id = app();
   const bounded = plan(JSON.stringify({ image: 'nginx', cpuLimit: '2', memoryLimit: '1G' }), 'single', 2);

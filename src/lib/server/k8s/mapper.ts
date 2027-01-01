@@ -12,7 +12,7 @@ import {
 } from '../deploy/plan';
 import { parseAppsecRules, parseRuleList, type AppsecRuleId } from '../appsec';
 import { firstRuleRefusal } from '#lib/appsec-rules.ts';
-import { k8sPodTemplate } from '../kubernetes';
+import { k8sPodTemplate, checkedReplicas, manifestDocuments, k8sReplicas } from '../kubernetes';
 import { domainFormatError } from '../domains';
 
 // ── Path matching utility ──────────────────────────────────────
@@ -112,6 +112,73 @@ export function imageReferenceOrBlank(manifest: string | null | undefined): stri
     : '';
 }
 
+interface Member {
+  id: string;
+  status: string;
+  state?: string;
+  generation?: number;
+  labels?: string | null;
+}
+
+type Workload = {type?: string; manifest?: string | null; replicas: number};
+
+export function desiredReplicas(app: Workload) {
+  if (app.type === 'k8s' && app.manifest) {
+    try { return k8sReplicas(app.manifest); } catch { /* tolerate a malformed saved edit */ }
+  }
+  return app.replicas;
+}
+
+export function replicaCounts(app: Workload, rows: Member[]) {
+  const groups = new Map<string, { size: number; members: Member[] }>();
+  let legacySize = 1;
+  if (app.type === 'k8s' && app.manifest) {
+    try {
+      // Before replica labels existed, each deployment ran one instance of each service.
+      legacySize = manifestDocuments(app.manifest).reduce((n, d) =>
+        n + ((d.spec?.template?.spec ?? d.spec)?.containers?.length ?? 0), 0) || 1;
+    } catch { legacySize = Infinity; }
+  }
+  for (const row of rows) {
+    if ((row.state && row.state !== 'active') || row.status === 'missing') continue;
+    let key = row.id;
+    let size = 1;
+    if (app.type === 'k8s') {
+      let labels;
+      try { labels = JSON.parse(row.labels ?? '{}'); } catch { /* legacy */ }
+      const replica = labels?.['rudder.replica'];
+      key = `${row.generation ?? 1}:${replica || 'legacy'}`;
+      size = replica ? Number(labels['rudder.replica.members']) : legacySize;
+    }
+    const group = groups.get(key) ?? { size, members: [] as Member[] };
+    if (group.size !== size) group.size = Infinity;
+    group.members.push(row);
+    groups.set(key, group);
+  }
+  const ready = [...groups.values()].filter(g =>
+    g.members.length === g.size && g.members.every(m => m.status === 'running')).length;
+  return { count: groups.size, ready };
+}
+
+// This API is also available to team API keys. Never serialize the raw manifest:
+// command arguments, literal environment or last-applied annotations may be private.
+function projectedPod(manifest: string | null) {
+  try {
+    const doc = manifestDocuments(manifest ?? '').find(d => ['deployment', 'pod'].includes(d.kind?.toLowerCase()));
+    const pod = doc?.spec?.template?.spec ?? doc?.spec;
+    if (!Array.isArray(pod?.containers) || !pod.containers.length) return;
+    return {
+      containers: pod.containers.map((c: any) => ({
+        name: c.name, image: c.image, ports: c.ports, volumeMounts: c.volumeMounts,
+        resources: c.resources, envFrom: c.envFrom,
+        env: c.env?.filter((v: any) => v.valueFrom).map((v: any) => ({name:v.name, valueFrom:v.valueFrom})),
+      })),
+      volumes: pod.volumes,
+      restartPolicy: pod.restartPolicy ?? 'Always',
+    };
+  } catch { return; }
+}
+
 export function applicationToDeployment(
   app: {
     id: string;
@@ -130,13 +197,14 @@ export function applicationToDeployment(
     updatedAt: Date;
   },
   teamSlug: string,
-  appContainers: Array<{ id: string; status: string }>,
+  appContainers: Member[],
   /**
    * Message from a deploy that just failed, if any.  Surfaced as a failing
    * Progressing condition so `kubectl` reports the rollout accurately instead
    * of always claiming success.
    */
   deployError?: string | null,
+  pending = false,
 ) {
   let image = '';
   let ports: Array<{ containerPort: number; protocol: string }> = [];
@@ -203,7 +271,10 @@ export function applicationToDeployment(
   const declaredPorts = parseExposedPorts(app.exposedPorts);
   const disabledRules = parseAppsecRules(app.appsecDisabledRules);
 
-  const running = appContainers.filter((c) => c.status === 'running').length;
+  const { count, ready: running } = replicaCounts(app, appContainers);
+  const projected = app.type === 'k8s' ? projectedPod(app.manifest) : undefined;
+  const desired = desiredReplicas(app);
+  const progressing = pending || running < desired;
 
   return {
     apiVersion: 'apps/v1',
@@ -218,6 +289,7 @@ export function applicationToDeployment(
       labels: { app: app.name },
       annotations: {
         'rudder.dev/type': app.type,
+        'rudder.dev/projection': 'read-only',
         ...(app.workerId ? { 'rudder.dev/worker-id': app.workerId } : {}),
         ...(app.domain ? { 'rudder.dev/domain': app.domain } : {}),
         ...(app.description ? { 'rudder.dev/description': app.description } : {}),
@@ -240,11 +312,11 @@ export function applicationToDeployment(
       },
     },
     spec: {
-      replicas: app.replicas,
+      replicas: desired,
       selector: { matchLabels: { app: app.name } },
       template: {
         metadata: { labels: { app: app.name } },
-        spec: {
+        spec: projected ?? {
           containers: [
             {
               name: app.name,
@@ -266,10 +338,10 @@ export function applicationToDeployment(
       },
     },
     status: {
-      replicas: appContainers.length,
+      replicas: count,
       readyReplicas: running,
       availableReplicas: running,
-      updatedReplicas: appContainers.length,
+      updatedReplicas: deployError || pending ? 0 : count,
       observedGeneration: 1,
       conditions: [
         {
@@ -291,10 +363,10 @@ export function applicationToDeployment(
           status: deployError ? 'False' : 'True',
           lastUpdateTime: app.updatedAt.toISOString(),
           lastTransitionTime: app.createdAt.toISOString(),
-          reason: deployError ? 'ProgressDeadlineExceeded' : 'NewReplicaSetAvailable',
+          reason: deployError ? 'ProgressDeadlineExceeded' : progressing ? 'ReplicaSetUpdated' : 'NewReplicaSetAvailable',
           message: deployError
             ? `ReplicaSet "${app.name}" failed to progress: ${deployError}`
-            : `ReplicaSet "${app.name}" has successfully progressed.`,
+            : progressing ? `ReplicaSet "${app.name}" is waiting for readiness.` : `ReplicaSet "${app.name}" has successfully progressed.`,
         },
       ],
     },
@@ -598,7 +670,7 @@ export function parseDeploymentBody(body: any): {
     name,
     image: template.containers[0].image,
     environment: null, // Env vars are extracted from the full manifest by parseK8sManifest
-    replicas: spec.replicas ?? 1,
+    replicas: checkedReplicas(spec.replicas),
     manifest,
     restartPolicy,
     type: 'k8s',          // Treat kubectl-applied deployments as k8s type
@@ -641,7 +713,7 @@ export function deploymentToScale(
       uid: app.id,
       resourceVersion: String(app.updatedAt.getTime()),
     },
-    spec: { replicas: app.replicas },
+    spec: { replicas: desiredReplicas(app) },
     status: { replicas: currentReplicas },
   };
 }

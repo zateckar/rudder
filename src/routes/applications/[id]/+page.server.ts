@@ -1,3 +1,4 @@
+import { scalableReplicas } from '#lib/server/kubernetes.ts';
 import { redirect, error } from '@sveltejs/kit';
 import { db, safeWorkerColumns } from '#lib/db/index.ts';
 import { applications, workers, containers } from '#lib/db/schema.ts';
@@ -52,6 +53,7 @@ export const load = async ({ params, cookies }: { params: { id: string }; cookie
 
   return {
     user: ctx.user,
+    scalableReplicas: scalableReplicas(application),
     application,
     worker,
     containers: appContainers,

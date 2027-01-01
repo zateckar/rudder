@@ -63,7 +63,7 @@ function checkVersion(current: NetworkPolicy | null, version: string) {
   }
 }
 
-function checkGeographicLocations(current: NetworkPolicy | null, next: NetworkPolicy | null) {
+export function checkGeographicLocations(current: NetworkPolicy | null, next: NetworkPolicy | null) {
   if (!hasGeographicRules(next)) return;
   const existing = new Set([...(current?.allowGeo ?? []), ...(current?.denyGeo ?? [])]);
   const added = [...(next?.allowGeo ?? []), ...(next?.denyGeo ?? [])].filter((code) => !existing.has(code));
@@ -86,8 +86,12 @@ export async function readNetworkPolicyEdit(request: Request): Promise<NetworkPo
   if (typeof body?.version !== 'string' || !/^[0-9a-f]{64}$/.test(body.version)) {
     throw new ValidationError('A policy version is required.');
   }
+  return { version: body.version, policy: await validatedNetworkPolicy(body.policy) };
+}
+
+export async function validatedNetworkPolicy(input: unknown): Promise<NetworkPolicy | null> {
   try {
-    const policy = parseNetworkPolicy(body.policy);
+    const policy = parseNetworkPolicy(input);
     if (policy && hasGeographicRules(policy)) {
       const dataset = await geographicDataset();
       // Compiled outside the save transaction. Without a dataset the location
@@ -98,7 +102,7 @@ export async function readNetworkPolicyEdit(request: Request): Promise<NetworkPo
           `${MAX_GEOGRAPHIC_RULE_TERMS.toLocaleString('en-US')} a worker can enforce. Use fewer or broader locations.`);
       }
     }
-    return { version: body.version, policy };
+    return policy;
   } catch (error) {
     throw new ValidationError((error as Error).message);
   }

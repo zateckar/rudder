@@ -12,6 +12,19 @@ import {
 } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 
+/** Never unlink this sibling. SQLite releases the writer lock even after a crash.
+ * The live database itself can be replaced while this handle remains locked. */
+export function acquireDatabaseGuard(path: string): Database {
+  const guard = new Database(path + '.instance-lock');
+  try {
+    guard.run('BEGIN IMMEDIATE');
+    return guard;
+  } catch (cause) {
+    guard.close(true);
+    throw new Error('Cannot acquire exclusive database guard. Stop the other Rudder instance before startup.', { cause });
+  }
+}
+
 interface RestoreJournal {
   version: 1;
   candidate: string;
@@ -100,6 +113,9 @@ function prepareRestoreDatabase(path: string): void {
   try {
     candidate.run('PRAGMA journal_mode = DELETE');
     migrate(drizzle(candidate, { schema }), { migrationsFolder: resolveMigrationsDir() });
+    // The backup's process never owned this installation. A recent or
+    // future-dated heartbeat must not prevent startup after replacement.
+    candidate.run('DELETE FROM instance_lease');
   } finally { candidate.close(true); }
   validateRestoreDatabase(path);
   const fd = openSync(path, 'r+');
@@ -218,31 +234,43 @@ export function applyPendingDatabaseRestore(dbPath: string): boolean {
   // Recheck its migrations on the candidate, before altering the live file.
   path = preparePendingCandidate(dbPath, journal, path);
 
-  if (journal.phase === 'staged') {
+  // Candidate presence proves the atomic rename has not occurred. Legacy
+  // processes could have committed after the first snapshot was prepared.
+  const retry = journal.phase === 'prepared';
+  if (retry) validateRestoreDatabase(recovery, false);
+  {
     if (!existsSync(dbPath)) throw new Error('Cannot preserve the current database: it is missing.');
     const previous = `${recovery}.${randomUUID()}.tmp`;
     // VACUUM reads committed WAL transactions too. Closing this temporary
     // connection before replacement also finishes SQLite's normal checkpoint.
     try {
       const current = new Database(dbPath, { readwrite: true, create: false });
-      try { current.run('VACUUM INTO ?', [previous]); }
+      try {
+        // Checkpoint WAL and refuse replacement if even a pre-guard release
+        // still holds the database. Never unlink another connection's WAL.
+        const mode = current.query('PRAGMA journal_mode = DELETE').get() as { journal_mode: string };
+        if (mode.journal_mode !== 'delete') throw new Error('Cannot obtain exclusive restore access.');
+        current.run('VACUUM INTO ?', [previous]);
+      }
       finally { current.close(true); }
       validateRestoreDatabase(previous, false);
       const fd = openSync(previous, 'r+');
       try { fsyncSync(fd); } finally { closeSync(fd); }
+      if (retry && checksum(previous) !== checksum(recovery)) {
+        const earlier = recovery + '.prior-' + randomUUID();
+        copyFileSync(recovery, earlier, constants.COPYFILE_EXCL);
+        const copy = openSync(earlier, 'r+');
+        try { fsyncSync(copy); } finally { closeSync(copy); }
+        syncDirectory(dirname(dbPath));
+      }
       renameSync(previous, recovery);
       syncDirectory(dirname(dbPath));
     } finally { if (existsSync(previous)) unlinkSync(previous); }
     journal.phase = 'prepared';
     saveJournal(dbPath, journal);
-  } else {
-    // The previous process already saved the recovery snapshot. Overwriting
-    // it during retry could lose the only complete pre-restore state.
-    validateRestoreDatabase(recovery, false);
   }
-
-  for (const sidecar of [`${dbPath}-wal`, `${dbPath}-shm`]) {
-    if (existsSync(sidecar)) unlinkSync(sidecar);
+  if (existsSync(dbPath + '-wal') || existsSync(dbPath + '-shm')) {
+    throw new Error('Database sidecars remain after checkpoint. Stop all connections before restoring.');
   }
   renameSync(path, dbPath);
   syncDirectory(dirname(dbPath));

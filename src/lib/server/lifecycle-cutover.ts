@@ -3,7 +3,7 @@ import { applications, containers, deployments, workers } from '#lib/db/schema.t
 import { eq, inArray, sql } from 'drizzle-orm';
 
 /** What a cutover may write to the application row alongside the role changes. */
-export type DeploymentConfiguration = Partial<Pick<typeof applications.$inferSelect, 'manifest' | 'environment' | 'volumes' | 'replicas'>>;
+export type DeploymentConfiguration = Partial<Pick<typeof applications.$inferSelect, 'manifest' | 'environment' | 'volumes' | 'replicas' | 'type' | 'restartPolicy' | 'healthcheck' | 'exposedPorts'>>;
 
 /** All role changes and their crash-recovery marker commit in one SQLite transaction. */
 export function commitGenerationCutover(

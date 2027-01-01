@@ -3,6 +3,7 @@ import { eq, inArray } from 'drizzle-orm';
 import { db } from '#lib/db/index.ts';
 import {
   alertEvents,
+  notificationChannels,
   alertRules,
   applications,
   containerMetrics,
@@ -10,7 +11,7 @@ import {
   workerMetrics,
   workers,
 } from '#lib/db/schema.ts';
-import { evaluateAlerts, getSeverity } from './alerts';
+import { drainAlertDeliveries, evaluateAlerts, getSeverity } from './alerts';
 
 const W1 = 'alerts-test-w1';
 const W2 = 'alerts-test-w2';
@@ -169,4 +170,46 @@ describe('alert evaluation', () => {
     await evaluateAlerts();
     expect(eventsFor(RULES.singleContainer)).toHaveLength(0);
   });
+});
+
+describe('durable alert delivery', () => {
+  for (const behavior of ['success', 'exhaustion', 'retarget', 'acknowledge']) {
+    test(behavior + ' after the initial delivery failed', async () => {
+      const id = 'alerts-delivery-test-' + behavior;
+      const now = new Date();
+      // Invalid config fails locally without a network connection.
+      db.insert(notificationChannels).values({
+        id, type: 'webhook', enabled: true, config: 'invalid', name: id, createdAt: now, updatedAt: now,
+      }).run();
+      db.insert(alertRules).values(rule(id, { resourceId: W2, channelId: id })).run();
+      try {
+        await Promise.all([evaluateAlerts(), evaluateAlerts()]);
+        const events = eventsFor(id);
+        expect(events).toHaveLength(1);
+        expect(events[0].deliveryAttempts).toBe(1);
+        const due = events[0].deliveryDueAt!;
+        expect(due.getTime()).toBeGreaterThan(now.getTime());
+        if (behavior === 'retarget') db.update(alertRules).set({ channelId: null }).where(eq(alertRules.id, id)).run();
+        if (behavior === 'acknowledge') db.update(alertEvents).set({ acknowledged: true }).where(eq(alertEvents.ruleId, id)).run();
+        let calls = 0;
+        const send = async () => {
+          calls++;
+          if (behavior === 'exhaustion' && calls === 1) throw new Error('injected');
+          return behavior === 'success';
+        };
+        await drainAlertDeliveries(new Date(due.getTime() - 1), send);
+        expect(calls).toBe(0);
+        await Promise.all([drainAlertDeliveries(due, send), drainAlertDeliveries(due, send)]);
+        await drainAlertDeliveries(new Date(due.getTime() + 120000), send);
+        await drainAlertDeliveries(new Date(due.getTime() + 600000), send);
+        expect(calls).toBe(behavior === 'success' ? 1 : behavior === 'exhaustion' ? 2 : 0);
+        expect(eventsFor(id)).toHaveLength(1);
+        expect(eventsFor(id)[0].deliveryDueAt).toBeNull();
+      } finally {
+        db.delete(alertEvents).where(eq(alertEvents.ruleId, id)).run();
+        db.delete(alertRules).where(eq(alertRules.id, id)).run();
+        db.delete(notificationChannels).where(eq(notificationChannels.id, id)).run();
+      }
+    });
+  }
 });

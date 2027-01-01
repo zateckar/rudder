@@ -256,6 +256,58 @@ export interface K8sManifest {
   spec?: K8sPodSpec | K8sServiceSpec;
 }
 
+export function checkedReplicas(value: unknown): number {
+  if (value === undefined) return 1;
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 1 || value > 10) {
+    throw new ManifestError('spec.replicas must be an integer between 1 and 10');
+  }
+  return value;
+}
+
+export function manifestDocuments(manifest: string): any[] {
+  return manifest.trim().startsWith('{') ? [JSON.parse(manifest)] : parseYamlDocuments(manifest);
+}
+
+export function k8sReplicas(manifest: string): number {
+  const docs = manifestDocuments(manifest);
+  return docs.reduce((count, doc) => {
+    const kind = doc.kind?.toLowerCase();
+    if (kind === 'pod') return count + 1;
+    // Some historical rollback snapshots retained only the Deployment spec.
+    if (kind === 'deployment' || (!kind && docs.length === 1)) {
+      if (!doc.spec) throw new ManifestError('Deployment spec is required.');
+      return count + checkedReplicas(doc.spec.replicas);
+    }
+    return count;
+  }, 0) || 1;
+}
+
+function scalableDeployment(manifest: string) {
+  const docs = manifestDocuments(manifest);
+  const workloads = docs.filter(doc => ['deployment', 'pod'].includes(doc.kind?.toLowerCase()));
+  if (workloads.length !== 1 || workloads[0].kind.toLowerCase() !== 'deployment') {
+    throw new ManifestError('Scale requires exactly one Deployment and no standalone Pods.');
+  }
+  if (!workloads[0].spec) throw new ManifestError('Deployment spec is required.');
+  return { docs, workload: workloads[0] };
+}
+
+export function scalableReplicas(app: { type: string; replicas: number; manifest: string | null }): number | null {
+  if (app.type === 'single') return app.replicas;
+  if (app.type !== 'k8s' || !app.manifest) return null;
+  try { return checkedReplicas(scalableDeployment(app.manifest).workload.spec.replicas); }
+  catch { return null; }
+}
+
+export function withK8sReplicas(manifest: string, replicas: number): string {
+  const { docs, workload } = scalableDeployment(manifest);
+  workload.spec.replicas = checkedReplicas(replicas);
+  // A document marker keeps the multi-document YAML reader in use even
+  // when each individual object is serialized as JSON (a YAML subset).
+  if (docs.length === 1) return JSON.stringify(docs[0]);
+  return docs.map(doc => '---\n' + JSON.stringify(doc)).join('\n');
+}
+
 export function parseK8sManifest(manifest: string, ctx: PlanContext): DeploymentPlan {
   const { appName, baseDomain, allocatePort } = ctx;
   // Detect JSON vs YAML — kubectl manifest is stored as JSON, UI YAML upload is YAML
@@ -280,18 +332,21 @@ export function parseK8sManifest(manifest: string, ctx: PlanContext): Deployment
 
   const containers: PlannedContainer[] = [];
   const notes: string[] = [];
-  /** Volumes declared by the Pod spec, by name, as written. */
-  const volumes: Record<string, K8sVolume> = {};
+
 
   // ConfigMaps and Secrets are read first: a manifest may declare them after
   // the Pod that mounts them, and a document order dependency would be a
   // surprise nobody could debug from the error message.
   const objects = collectManifestObjects(docs);
 
-  /** Which containers mount each volume, so a shared `emptyDir` can be refused. */
-  const mountedBy = new Map<string, string[]>();
+  let workload = 0;
 
   interface PendingContainer {
+    replicas: number;
+    workload: number;
+    size: number;
+    volumes: Record<string, K8sVolume>;
+    mountedBy: Map<string, string[]>;
     container: K8sContainer;
     metadata: K8sMetadata;
     restartPolicy?: string;
@@ -309,12 +364,17 @@ export function parseK8sManifest(manifest: string, ctx: PlanContext): Deployment
       const podSpec = (kind === 'pod' ? spec : spec.template?.spec) as K8sPodSpec | undefined;
       if (!podSpec) continue;
 
+      const replicas = kind === 'deployment' ? checkedReplicas(spec.replicas) : 1;
+      workload++;
+      const volumes: Record<string, K8sVolume> = Object.create(null);
+      const mountedBy = new Map<string, string[]>();
       if (podSpec.volumes) {
         for (const vol of podSpec.volumes) volumes[vol.name] = vol;
       }
 
       for (const container of podSpec.containers ?? []) {
-        pending.push({ container, metadata, restartPolicy: podSpec.restartPolicy });
+        pending.push({ container, metadata, restartPolicy: podSpec.restartPolicy,
+          volumes, mountedBy, replicas, workload, size: podSpec.containers!.length });
         for (const vm of container.volumeMounts ?? []) {
           mountedBy.set(vm.name, [...(mountedBy.get(vm.name) ?? []), container.name]);
         }
@@ -330,7 +390,7 @@ export function parseK8sManifest(manifest: string, ctx: PlanContext): Deployment
     throw new ManifestError('No Pod or Deployment found in manifest');
   }
 
-  for (const { container, metadata, restartPolicy } of pending) {
+  for (const { container, metadata, restartPolicy, volumes, mountedBy } of pending) {
     containers.push(
       parseK8sContainer(container, metadata, {
         volumes,
@@ -379,7 +439,36 @@ export function parseK8sManifest(manifest: string, ctx: PlanContext): Deployment
     }
   }
 
-  return { containers, notes };
+  // Assign routes once per service before expanding its replicas. Keep the
+  // service alias and digest key stable while allocating separate host ports.
+  const expanded: PlannedContainer[] = [];
+  const names = new Set<string>();
+  for (const [index, original] of containers.entries()) {
+    const { replicas, size, workload } = pending[index];
+    if (replicas > 1 && original.mounts.some(m =>
+      (m.kind === 'bind' || m.kind === 'volume') && m.mode !== 'ro')) {
+      throw new ManifestError(`Container "${original.key}" cannot share writable persistent storage across replicas.`);
+    }
+    for (let ordinal = 1; ordinal <= replicas; ordinal++) {
+      const row = ordinal === 1 ? original : structuredClone(original);
+      if (replicas > 1) row.name = plannedContainerName(ctx, `${row.key}-${ordinal}`);
+      if (names.has(row.name)) throw new ManifestError(`Replica name collision: ${row.name}`);
+      names.add(row.name);
+      row.labels['rudder.replica'] = `${workload}.${ordinal}`;
+      row.labels['rudder.replica.members'] = String(size);
+      if (ordinal > 1) {
+        for (const [key, bindings] of Object.entries(row.ports)) {
+          const hostPort = allocatePort();
+          bindings[0].hostPort = String(hostPort);
+          for (const route of row.routes) {
+            if (route.containerPort === Number(key.split('/')[0])) route.hostPort = hostPort;
+          }
+        }
+      }
+      expanded.push(row);
+    }
+  }
+  return { containers: expanded, notes };
 }
 
 /**
@@ -628,13 +717,13 @@ function parseK8sContainer(
   }
 
   let memory: number | undefined;
-  if (container.resources?.limits?.memory) {
+  if (container.resources?.limits?.memory !== undefined) {
     memory = parseMemory(container.resources.limits.memory);
   }
 
-  let cpuShares: number | undefined;
-  if (container.resources?.limits?.cpu) {
-    cpuShares = parseCpu(container.resources.limits.cpu);
+  let cpuQuota: number | undefined;
+  if (container.resources?.limits?.cpu !== undefined) {
+    cpuQuota = parseCpuQuota(container.resources.limits.cpu);
   }
 
   const aliases = networkAliases(ctx.appName, container.name);
@@ -674,8 +763,8 @@ function parseK8sContainer(
     command: container.args,
     workingDir: container.workingDir,
     memory,
-    cpuQuota: cpuShares ? cpuShares * 100 : undefined,
-    cpuPeriod: cpuShares ? 100000 : undefined,
+    cpuQuota,
+    cpuPeriod: cpuQuota ? 100000 : undefined,
   };
 }
 
@@ -699,36 +788,25 @@ export function podmanRestartPolicy(
   }
 }
 
-function parseMemory(memStr: string): number {
-  const match = memStr.match(/^(\d+)([eEiKmMgG]?)$/);
-  if (!match) return 0;
-  
-  const value = parseInt(match[1], 10);
-  const unit = (match[2] || 'b').toLowerCase();
-  
-  switch (unit) {
-    case 'e':
-      return value * 1024 * 1024 * 1024 * 1024;
-    case 'p':
-      return value * 1024 * 1024 * 1024 * 1024;
-    case 't':
-      return value * 1024 * 1024 * 1024;
-    case 'g':
-      return value * 1024 * 1024 * 1024;
-    case 'm':
-      return value * 1024 * 1024;
-    case 'k':
-      return value * 1024;
-    default:
-      return value;
+function parseMemory(input: unknown): number {
+  const match = /^(\d+(?:\.\d+)?|\.\d+)(Ki|Mi|Gi|Ti|Pi|k|K|M|G|T|P)?$/.exec(String(input));
+  if (match) {
+    const unit = match[2] ?? '';
+    const exponent = unit ? 'KMGTP'.indexOf(unit[0].toUpperCase()) + 1 : 0;
+    const bytes = Math.ceil(Number(match[1]) * (unit.endsWith('i') ? 1024 : 1000) ** exponent);
+    if (Number.isSafeInteger(bytes) && bytes > 0) return bytes;
   }
+  throw new ManifestError('Invalid memory limit. Use positive bytes or a supported unit such as M, Mi or Gi.');
 }
 
-function parseCpu(cpuStr: string): number {
-  if (cpuStr.endsWith('m')) {
-    return parseInt(cpuStr, 10);
+function parseCpuQuota(input: unknown): number {
+  const match = /^(\d+(?:\.\d{1,3})?|\.\d{1,3})(m)?$/.exec(String(input));
+  if (match) {
+    const millicores = Number(match[1]) * (match[2] ? 1 : 1000);
+    const quota = Math.round(millicores) * 100;
+    if (Math.abs(millicores - Math.round(millicores)) < 1e-8 && Number.isSafeInteger(quota) && quota >= 1000) return quota;
   }
-  return Math.floor(parseFloat(cpuStr) * 1024);
+  throw new ManifestError('Invalid CPU limit. Use cores or whole millicores, minimum 10m for the 100ms CPU period.');
 }
 
 export function validateK8sManifest(manifest: string): { valid: boolean; errors: string[] } {
@@ -764,6 +842,7 @@ export function validateK8sManifest(manifest: string): { valid: boolean; errors:
         continue;
       }
       
+      if (doc.kind.toLowerCase() === 'deployment') checkedReplicas(doc.spec?.replicas);
       if (!supportedKinds.includes(doc.kind.toLowerCase())) {
         errors.push(`Unsupported kind: ${doc.kind}`);
       }

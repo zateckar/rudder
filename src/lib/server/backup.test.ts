@@ -2,7 +2,7 @@ import { afterAll, beforeAll, expect, test } from 'bun:test';
 import { db, sqlite } from '#lib/db/index.ts';
 import { backupConfig } from '#lib/db/schema.ts';
 import { encrypt } from './encryption';
-import { listBackups, restoreBackup, testConnection } from './backup';
+import { performBackup, listBackups, restoreBackup, testConnection } from './backup';
 import { dirname, join } from 'node:path';
 import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { eq } from 'drizzle-orm';
@@ -72,4 +72,43 @@ test('restore API stages the snapshot without replacing the live database', asyn
     }
     rmSync(snapshot);
   }
+});
+
+test('Azure continuation is decoded, signed per request and globally sorted', async () => {
+  const calls: string[] = [];
+  await withFetch((async (url: string, init: RequestInit) => {
+    const marker = new URL(url).searchParams.get('marker');
+    if (calls.length) expect(marker).toBe('a&b+c=/');
+    calls.push(new Headers(init.headers).get('authorization')!);
+    return new Response(`<EnumerationResults><Blobs><Blob><Name>${marker ? 'new' : 'old'}</Name>
+      <Last-Modified>${marker ? '2026-03-01' : '2025-01-01'}</Last-Modified></Blob></Blobs>
+      <NextMarker>${marker ? '' : 'a&amp;b+c=/'}</NextMarker></EnumerationResults>`);
+  }) as unknown as typeof fetch, async () => {
+    expect((await listBackups()).map(b => b.name)).toEqual(['new','old']);
+    expect(new Set(calls).size).toBe(2);
+  });
+});
+
+test('rejects repeated continuation markers instead of returning partial results', async () => {
+  await withFetch((async () => new Response('<EnumerationResults><Blobs/><NextMarker>x</NextMarker></EnumerationResults>')) as unknown as typeof fetch,
+    async () => { await expect(listBackups()).rejects.toThrow('continuation'); });
+});
+
+test('overlapping backup requests cannot overwrite an uploading snapshot', async () => {
+  const urls: string[] = [];
+  let release!: () => void;
+  const waiting = new Promise<void>(resolve => { release = resolve; });
+  await withFetch((async (url: string, init: RequestInit) => {
+    urls.push(url);
+    expect(init.signal).toBeDefined();
+    if (urls.length === 1) await waiting;
+    return new Response(null, { status: 201 });
+  }) as unknown as typeof fetch, async () => {
+    const first = performBackup();
+    try { expect((await performBackup()).message).toContain('already'); }
+    finally { release(); }
+    expect((await first).success).toBe(true);
+    expect((await performBackup()).success).toBe(true);
+    expect(new Set(urls).size).toBe(2);
+  });
 });

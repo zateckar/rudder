@@ -1,4 +1,5 @@
 import { forgetWorkerInfo } from '#lib/server/worker-info-cache.ts';
+import { isLocked, workerDeployLock } from '#lib/server/locks.ts';
 import { redirect, fail, error } from '@sveltejs/kit';
 import { db, safeWorkerColumns } from '#lib/db/index.ts';
 import { workers } from '#lib/db/schema.ts';
@@ -65,7 +66,8 @@ export const actions = {
       podmanApiUrl: podmanApiUrl || (baseDomain ? `https://podman-api.${baseDomain}` : `https://${hostname}`),
     };
 
-    await db.update(workers).set(updates).where(eq(workers.id, params.id));
+    if (isLocked(workerDeployLock(params.id))) return fail(409, { error: 'Worker busy' });
+    db.update(workers).set(updates).where(eq(workers.id, params.id)).run();
 
     forgetWorkerInfo(params.id);
     throw redirect(303, `/workers/${params.id}`);

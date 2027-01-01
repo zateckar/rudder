@@ -255,6 +255,32 @@ describe('image update settings through application forms and configuration file
     expect(exported).not.toHaveProperty('autoUpdateLastCheckedAt');
   });
 
+  test('versioned application exports round-trip validated network, AppSec and idle settings', async () => {
+    const teamNetworkPolicy = { allow: ['192.0.2.1'], deny: [], denyUnmatched: true };
+    const source = (await imported('portable-settings', { manifest: 'nginx:latest' })).application!;
+    db.update(applications).set({
+      teamNetworkPolicy, appsecDisabledRules: '[942100]', scaleToZeroIdleMinutes: 45,
+      environment: JSON.stringify([{ key: 'PRIVATE', value: 'private-test-value', secret: true }]),
+    }).where(eq(applications.id, source.id)).run();
+    const exported = await (await exportApplication({ params: { id: source.id }, cookies })).json();
+    expect(exported).toMatchObject({ exportVersion: 1, requiresAdminNetworkPolicy: false, appsecDisabledRules: [942100] });
+    expect(JSON.stringify(exported)).not.toContain('private-test-value');
+    const copy = await imported('portable-copy', exported);
+    expect(copy.application).toMatchObject({
+      teamNetworkPolicy, appsecDisabledRules: '[942100]', scaleToZeroIdleMinutes: 45,
+    });
+    db.update(applications).set({ adminNetworkPolicy: teamNetworkPolicy }).where(eq(applications.id, source.id)).run();
+    const blocked = await (await exportApplication({ params: { id: source.id }, cookies })).json();
+    expect(blocked.requiresAdminNetworkPolicy).toBe(true);
+    expect(blocked).not.toHaveProperty('adminNetworkPolicy');
+    for (const config of [blocked, { exportVersion: 2 }, { adminNetworkPolicy: teamNetworkPolicy },
+      { scaleToZeroIdleMinutes: 0 }, { appsecDisabledRules: [949110] }, { teamNetworkPolicy: {} }]) {
+      const result = await imported('portable-invalid', config);
+      expect(result.response.status).toBe(400);
+      expect(result.application).toBeUndefined();
+    }
+  });
+
   test('old imports stay disabled and imported opt-in accepts only a JSON boolean true', async () => {
     const old = await imported('image-update-import-old', { manifest: 'nginx:latest' });
     expect(old.response.status).toBe(200);

@@ -775,6 +775,7 @@ describe('generateProvisioningScript', () => {
   test('the metrics collector reads the cache instead of running apt itself', () => {
     const collector = blobFor('/usr/local/bin/rudder-metrics.sh');
     expect(collector).toContain('/var/lib/rudder/updates.json');
+    expect(collector).toContain('[ -f /var/run/reboot-required ]');
     // No apt invocation on this path — only the comment explaining why.
     expect(collector).not.toMatch(/^\s*apt-get/m);
     expect(collector).not.toMatch(/\$\(\s*apt-get/);

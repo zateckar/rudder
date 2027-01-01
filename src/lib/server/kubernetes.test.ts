@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import {
-  k8sPodTemplate,
+  k8sPodTemplate, withK8sReplicas, k8sReplicas,
   parseK8sManifest as parseManifest,
   tmpfsSize,
   validateK8sManifest,
@@ -384,8 +384,14 @@ spec:
 
   test('parses resource limits', () => {
     const [c] = parseK8sManifest(POD, 'tool');
-    expect(c.memory).toBe(512 * 1024 * 1024);
-    expect(c.cpuQuota).toBeGreaterThan(0);
+    expect(c.memory).toBe(512_000_000);
+    expect(c.cpuQuota).toBe(200_000);
+    const [binary] = parseK8sManifest(POD.replace('512M', '1.5Gi').replace('"2"', '500m'), 'tool');
+    expect(binary.memory).toBe(1.5 * 1024 ** 3);
+    expect(binary.cpuQuota).toBe(50_000);
+    expect(parseK8sManifest(POD.replace('"2"', '2'), 'tool')[0].cpuQuota).toBe(200_000);
+    expect(() => parseK8sManifest(POD.replace('512M', '512fish'), 'tool')).toThrow(/memory/);
+    expect(() => parseK8sManifest(POD.replace('"2"', 'invalid'), 'tool')).toThrow(/CPU/);
     expect(c.cpuPeriod).toBe(100000);
   });
 });
@@ -754,5 +760,29 @@ describe('validateK8sManifest', () => {
     const result = validateK8sManifest(': : :\n\t- broken');
     expect(result.valid).toBe(false);
     expect(result.errors.length).toBeGreaterThan(0);
+  });
+});
+
+describe('Kubernetes replica plans', () => {
+  const withReplica = (count: string) => DEPLOYMENT.replace('  template:', '  replicas: ' + count + '\n  template:');
+  test('plans full replicas with distinct ports and one service per container definition', () => {
+    const input = withReplica('3') + '        - name: sidecar\n          image: redis\n';
+    const rows = parseK8sManifest(input, 'shop', { baseDomain: 'example.com' });
+    expect(rows).toHaveLength(6);
+    expect(new Set(rows.map(c => c.name)).size).toBe(6);
+    const web = rows.filter(c => c.key === 'web');
+    expect(new Set(web.map(c => c.routes[0].hostPort)).size).toBe(3);
+    expect(new Set(web.map(c => c.routes[0].domain)).size).toBe(1);
+    expect(new Set(web.map(c => c.labels['rudder.replica'])).size).toBe(3);
+    expect(k8sReplicas(withK8sReplicas(input, 2))).toBe(2);
+  });
+  test('rejects invalid counts, ambiguous scale and duplicate writers', () => {
+    for (const n of ['0','11','1.5','"2"','null']) {
+      expect(() => parseK8sManifest(withReplica(n), 'shop')).toThrow(/replicas/);
+    }
+    expect(() => withK8sReplicas(DEPLOYMENT + '---\n' + DEPLOYMENT, 2)).toThrow();
+    const writers = withReplica('2') + '          volumeMounts: [{name: store, mountPath: /data}]\n      volumes: [{name: store, persistentVolumeClaim: {claimName: shared}}]';
+    expect(() => parseK8sManifest(writers, 'shop')).toThrow(/writable/);
+    expect(parseK8sManifest(writers.replace('mountPath:', 'readOnly: true, mountPath:'), 'shop')).toHaveLength(2);
   });
 });

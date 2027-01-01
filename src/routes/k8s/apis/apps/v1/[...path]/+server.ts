@@ -24,6 +24,7 @@ import {
 import type { K8sAuthContext } from '#lib/server/k8s/auth.ts';
 import {
   applicationToDeployment,
+  replicaCounts,
   deploymentToScale,
   parseDeploymentBody,
   k8sList,
@@ -32,16 +33,49 @@ import {
 import { db } from '#lib/db/index.ts';
 import {
   applications,
+  deployments,
+  applicationOperations,
   containers,
   workers,
 } from '#lib/db/schema.ts';
-import { eq, and } from 'drizzle-orm';
+import { eq, and, desc, inArray } from 'drizzle-orm';
+import { checkDeploymentInput, editedDeployment } from '#lib/server/k8s/edit.ts';
+import { applicationTask, launchTask, OperationBusy } from '#lib/server/application-operations.ts';
 import { executeApplicationDeploy } from '#lib/server/deploy.ts';
 import { deleteApplication } from '#lib/server/application-delete.ts';
 import { createApplicationWithQuota } from '#lib/server/quota.ts';
 import { buildAppDomain, assertDomainAvailable, withApplicationDomainWrite } from '#lib/server/domains.ts';
 import { serializeExposedPorts } from '#lib/server/deploy/plan.ts';
 import { serializeAppsecRules } from '#lib/server/appsec.ts';
+
+type App = typeof applications.$inferSelect;
+
+function activeMembers(id: string) {
+  return db.select({
+    id: containers.id, status: containers.status, labels: containers.labels, generation: containers.generation,
+  }).from(containers).where(and(eq(containers.applicationId, id), eq(containers.state, 'active'))).all();
+}
+
+// A deployment can fail before creating history (e.g. quota or worker busy).
+// Prefer a newer operation result, then the durable deployment record. Never
+// echo raw worker failure text into a deployment listing.
+function deploymentView(app: App, slug: string, error?: string | null) {
+  const history = db.select({
+    status: deployments.status, created: deployments.createdAt, manifest: deployments.manifest,
+  }).from(deployments).where(eq(deployments.applicationId, app.id))
+    .orderBy(desc(deployments.version)).limit(1).get();
+  const task = db.select({
+    status: applicationOperations.status, created: applicationOperations.createdAt,
+  }).from(applicationOperations).where(and(eq(applicationOperations.applicationId, app.id),
+    inArray(applicationOperations.kind, ['deploy', 'rollback', 'scale'])))
+    .orderBy(desc(applicationOperations.createdAt)).limit(1).get();
+  const latest = task && (!history || task.created >= history.created) ? task : history;
+  const failed = error || latest?.status === 'failed';
+  const pending = !latest || latest.status === 'running' || latest.status === 'pending' ||
+    (!!history && history.manifest !== app.manifest);
+  return applicationToDeployment(app, slug, activeMembers(app.id),
+    failed ? 'Deployment failed. Check deployment history and operations.' : null, pending);
+}
 
 // ── GET ────────────────────────────────────────────────────────
 
@@ -69,12 +103,7 @@ export async function GET({
         .where(eq(applications.teamId, team.id))
         .all();
       for (const app of teamApps) {
-        const appContainers = await db
-          .select()
-          .from(containers)
-          .where(eq(containers.applicationId, app.id))
-          .all();
-        items.push(applicationToDeployment(app, team.slug, appContainers));
+        items.push(deploymentView(app, team.slug));
       }
     }
     return k8sJson(k8sList('DeploymentList', 'apps/v1', items));
@@ -92,12 +121,7 @@ export async function GET({
       .all();
     const items: any[] = [];
     for (const app of teamApps) {
-      const appContainers = await db
-        .select()
-        .from(containers)
-        .where(eq(containers.applicationId, app.id))
-        .all();
-      items.push(applicationToDeployment(app, team.slug, appContainers));
+      items.push(deploymentView(app, team.slug));
     }
     return k8sJson(k8sList('DeploymentList', 'apps/v1', items));
   }
@@ -111,12 +135,7 @@ export async function GET({
     if (!app)
       return k8sError(404, `deployments.apps "${m.name}" not found`);
 
-    const appContainers = await db
-      .select()
-      .from(containers)
-      .where(eq(containers.applicationId, app.id))
-      .all();
-    return k8sJson(applicationToDeployment(app, team.slug, appContainers));
+    return k8sJson(deploymentView(app, team.slug));
   }
 
   // namespaces/:ns/deployments/:name/scale
@@ -130,13 +149,8 @@ export async function GET({
     if (!app)
       return k8sError(404, `deployments.apps "${m.name}" not found`);
 
-    const appContainers = await db
-      .select()
-      .from(containers)
-      .where(eq(containers.applicationId, app.id))
-      .all();
     return k8sJson(
-      deploymentToScale(app, team.slug, appContainers.length),
+      deploymentToScale(app, team.slug, replicaCounts(app, activeMembers(app.id)).count),
     );
   }
 
@@ -175,6 +189,8 @@ export async function POST({
 
     let parsed;
     try {
+      checkDeploymentInput(body, team.slug);
+      if (body.kind !== 'Deployment') throw new Error('Expected kind Deployment.');
       parsed = parseDeploymentBody(body);
     } catch (e: any) {
       return k8sError(422, e.message, 'Invalid');
@@ -249,20 +265,16 @@ export async function POST({
 
     if (reservationConflict) return k8sError(409, reservationConflict, 'AlreadyExists');
     if (!quota!.allowed) return k8sError(403, quota!.message!, 'Forbidden');
-    const deployError = await runDeploy(appId, 'create');
+    const deployError = await runDeploy(appId, 'create', ctx.apiKeyId);
 
     const app = await db
       .select()
       .from(applications)
       .where(eq(applications.id, appId))
       .get();
-    const appContainers = await db
-      .select()
-      .from(containers)
-      .where(eq(containers.applicationId, appId))
-      .all();
+    if (!app) return k8sError(404, 'Application was removed.');
     return k8sJson(
-      applicationToDeployment(app!, team.slug, appContainers, deployError),
+      deploymentView(app, team.slug, deployError),
       201,
     );
   }
@@ -392,9 +404,12 @@ export async function DELETE({
  * failed rollout leaves the Deployment in place — but the caller reports the
  * outcome through the Progressing condition rather than silently succeeding.
  */
-async function runDeploy(appId: string, phase: string): Promise<string | null> {
+async function runDeploy(appId: string, phase: string, apiKeyId: string): Promise<string | null> {
   try {
-    const result = await executeApplicationDeploy(appId, null);
+    const app = db.select().from(applications).where(eq(applications.id, appId)).get();
+    if (!app) return 'Application was removed.';
+    const result = await launchTask(applicationTask(app, 'deploy', apiKeyId),
+      reportProgress => executeApplicationDeploy(appId, null, { reportProgress })).completion;
     if (!result.success) {
       console.error(`[k8s] Deploy failed after ${phase}:`, result.message);
       return result.message;
@@ -436,7 +451,14 @@ async function handleUpdateDeployment(
 
   let parsed;
   try {
-    parsed = parseDeploymentBody(body);
+    if (body?.metadata?.resourceVersion !== undefined &&
+        body.metadata.resourceVersion !== String(app.updatedAt.getTime())) {
+      return k8sError(409, 'Deployment changed. Refresh before updating.', 'Conflict');
+    }
+    const patchType = request.method === 'PATCH'
+      ? request.headers.get('content-type')?.split(';')[0].trim().toLowerCase() || 'application/json'
+      : undefined;
+    parsed = parseDeploymentBody(editedDeployment(app, body, ns, patchType));
   } catch (e: any) {
     return k8sError(422, e.message, 'Invalid');
   }
@@ -448,7 +470,7 @@ async function handleUpdateDeployment(
     restartPolicy: parsed.restartPolicy,
     updatedAt: new Date(),
   };
-  if (parsed.environment !== undefined) updates.environment = parsed.environment;
+  // The separate Rudder environment (including secret entries) is never part of a Kubernetes edit.
   // Only when the annotation was present. An apply of a manifest that never
   // mentioned it must not clear a declaration set from the UI — that is the same
   // rule `description` and `domain` already follow here.
@@ -468,28 +490,26 @@ async function handleUpdateDeployment(
   }
   if (parsed.description) updates.description = parsed.description;
 
+  let saved = false;
   const reservationConflict = await withApplicationDomainWrite({ ...app, ...updates }, async () => {
-  await db
-    .update(applications)
-    .set(updates)
-    .where(eq(applications.id, app.id));
+    const current = db.select().from(applications).where(eq(applications.id, app.id)).get();
+    if (!current || JSON.stringify(current) !== JSON.stringify(app)) return;
+    db.update(applications).set(updates).where(eq(applications.id, app.id)).run();
+    saved = true;
   });
   if (reservationConflict) return k8sError(409, reservationConflict, 'AlreadyExists');
 
-  const deployError = await runDeploy(app.id, 'update');
+  if (!saved) return k8sError(409, 'Application changed. Refresh before editing.', 'Conflict');
+  const deployError = await runDeploy(app.id, 'update', ctx.apiKeyId);
 
   const updated = await db
     .select()
     .from(applications)
     .where(eq(applications.id, app.id))
     .get();
-  const appContainers = await db
-    .select()
-    .from(containers)
-    .where(eq(containers.applicationId, app.id))
-    .all();
+  if (!updated) return k8sError(404, 'Application was removed.');
   return k8sJson(
-    applicationToDeployment(updated!, team.slug, appContainers, deployError),
+    deploymentView(updated, team.slug, deployError),
   );
 }
 
@@ -513,7 +533,10 @@ async function handleUpdateScale(
     return k8sError(400, 'Invalid JSON body');
   }
 
-  const replicas = body.spec?.replicas;
+  if (body?.metadata?.resourceVersion !== undefined && body.metadata.resourceVersion !== String(app.updatedAt.getTime())) {
+    return k8sError(409, 'Deployment changed. Refresh before scaling.', 'Conflict');
+  }
+  const replicas = body?.spec?.replicas;
   if (
     typeof replicas !== 'number' ||
     replicas < 1 ||
@@ -529,12 +552,14 @@ async function handleUpdateScale(
 
   // The shared operation validates the requested plan before persisting scale.
   try {
-    const result = await executeApplicationDeploy(app.id, null, { replicas });
+    const result = await launchTask(applicationTask(app, 'scale', ctx.apiKeyId),
+      reportProgress => executeApplicationDeploy(app.id, null, { replicas, reportProgress })).completion;
     if (!result.success) {
       return k8sError(result.statusCode || 500, `Scale failed: ${result.message}`,
         result.statusCode === 403 ? 'Forbidden' : 'InternalError');
     }
   } catch (error: any) {
+    if (error instanceof OperationBusy) return k8sError(409, error.message, 'Conflict');
     return k8sError(500, `Scale failed: ${error.message}`, 'InternalError');
   }
 
@@ -543,13 +568,9 @@ async function handleUpdateScale(
     .from(applications)
     .where(eq(applications.id, app.id))
     .get();
-  const appContainers = await db
-    .select()
-    .from(containers)
-    .where(eq(containers.applicationId, app.id))
-    .all();
+  if (!updated) return k8sError(404, 'Application was removed.');
   return k8sJson(
-    deploymentToScale(updated!, team.slug, appContainers.length),
+    deploymentToScale(updated, team.slug, replicaCounts(updated, activeMembers(updated.id)).count),
   );
 }
 

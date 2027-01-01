@@ -4,7 +4,9 @@ import { db } from '#lib/db/index.ts';
 import { workers } from '#lib/db/schema.ts';
 import { eq } from 'drizzle-orm';
 import { timingSafeEqual, createHash, createPrivateKey, X509Certificate } from 'crypto';
-import { decryptField, encryptField } from '#lib/server/encryption.ts';
+import { encryptField } from '#lib/server/encryption.ts';
+import { workerCredentialMatches } from '#lib/server/worker-token.ts';
+import { isLocked, workerDeployLock } from '#lib/server/locks.ts';
 
 /** Compare two secrets without leaking length or content through timing. */
 function secretsMatch(a: string, b: string): boolean {
@@ -70,8 +72,7 @@ export async function POST({ request }: { request: Request }) {
 
   // Prove the caller is *this* worker, not merely a holder of the shared secret.
   const workerToken = typeof body.workerToken === 'string' ? body.workerToken : null;
-  const expectedToken = worker.configToken ? decryptField(worker.configToken) : null;
-  if (!workerToken || !expectedToken || !secretsMatch(workerToken, expectedToken)) {
+  if (!workerToken || !workerCredentialMatches(worker.id, workerToken)) {
     // One message for every failure: absent token, absent worker token, wrong
     // token. Distinguishing them would let a caller probe which hostnames are
     // registered and which are re-provisionable.
@@ -108,13 +109,14 @@ export async function POST({ request }: { request: Request }) {
   // (podman-api.<baseDomain>). This endpoint used to overwrite it with
   // https://<hostname>:8443, a port nothing opens, so rotating credentials broke
   // the connection they were meant to repair.
-  await db.update(workers)
+  if (isLocked(workerDeployLock(worker.id))) return json({ error: 'Worker busy' }, { status: 409 });
+  db.update(workers)
     .set({
       podmanCaCert: caCert,
       podmanClientCert: clientCert,
       podmanClientKey: encryptField(clientKey),
     })
-    .where(eq(workers.id, worker.id));
+    .where(eq(workers.id, worker.id)).run();
 
   forgetWorkerInfo(worker.id);
   console.log(`[register] Rotated Podman credentials for worker "${worker.name}" (${hostname})`);

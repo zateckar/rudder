@@ -1,4 +1,5 @@
 import { generateProvisioningScript } from '#lib/server/provisioning/index.ts';
+import { restartWorker } from '#lib/server/provisioning/restart.ts';
 import { forgetWorkerInfo } from '#lib/server/worker-info-cache.ts';
 import { json } from '@sveltejs/kit';
 import { db } from '#lib/db/index.ts';
@@ -8,7 +9,9 @@ import { executeSSHCommand, testSSHConnection } from '#lib/server/ssh.ts';
 import { packageForInventory, runtimeArchitecture, runtimeInventoryCommand } from '#lib/server/provisioning/worker-runtime-package.ts';
 import { env } from '#lib/server/env.ts';
 import { randomBytes } from 'crypto';
-import { withLock, LockError } from '#lib/server/locks.ts';
+import { LockError } from '#lib/server/locks.ts';
+import { withWorkerMaintenance, recoveryCheck } from '#lib/server/provisioning/maintenance.ts';
+import { stageWorkerToken } from '#lib/server/worker-token.ts';
 import type { RequestHandler } from './$types';
 import { parseJsonBody, schemas } from '#lib/server/validation.ts';
 import { requireAdminUser, route } from '#lib/server/auth.ts';
@@ -20,7 +23,6 @@ import {
   checkPublicUrlReachable,
   configEndpointUrl,
   appsecEndpointUrl,
-  generateConfigToken,
 } from '#lib/server/worker-config-endpoint.ts';
 
 /** Parse mTLS certificates and bouncer key from provisioning script stdout */
@@ -128,15 +130,14 @@ function describeRoutingFetchFailure(state: RoutingFetchState, endpoint: string)
 export const POST: RequestHandler = route(async (event) => {
   const userId = requireAdminUser(event).user.id;
 
-  const { workerId, sshPrivateKey: adHocKey, applyUpdates } = await parseJsonBody(
+  const { workerId, sshPrivateKey: adHocKey, applyUpdates, restartVm } = await parseJsonBody(
     event.request,
     schemas.provisionWorker,
   );
 
   try {
-    return await withLock(
-      `worker:${workerId}:provision`,
-      { operation: 'worker-provisioning', holder: userId },
+    return await withWorkerMaintenance(
+      workerId, userId,
       async () => {
         const worker = await db.select().from(workers).where(eq(workers.id, workerId)).get();
         
@@ -146,10 +147,6 @@ export const POST: RequestHandler = route(async (event) => {
 
         if (!adHocKey) {
           return json({ error: 'No SSH key provided. Paste the SSH private key in the provisioning dialog.' }, { status: 400 });
-        }
-
-        if (worker.status === 'provisioning') {
-          return json({ error: 'Worker is already being provisioned' }, { status: 409 });
         }
 
         // A worker with no base domain cannot be given an mTLS-protected route
@@ -211,8 +208,6 @@ export const POST: RequestHandler = route(async (event) => {
           const bouncerKey =
             decryptField(worker.crowdsecBouncerKey) || randomBytes(20).toString('hex');
 
-          const workerToken = generateConfigToken();
-
           // Ask first so the script carries one runtime package rather than
           // both. An unknown answer sends none, and the script reports that.
           const machine = await executeSSHCommand(sshTarget, runtimeInventoryCommand).catch(() => null);
@@ -229,7 +224,7 @@ export const POST: RequestHandler = route(async (event) => {
             controlPlane: {
               endpoint: configEndpointUrl(worker.id, env.PUBLIC_URL),
               appsecEndpoint: appsecEndpointUrl(worker.id, env.PUBLIC_URL),
-              token: workerToken,
+              token: stageWorkerToken(workerId),
               basicUser: worker.configBasicUser,
               basicPassword: decryptField(worker.configBasicPassword),
             },
@@ -237,9 +232,6 @@ export const POST: RequestHandler = route(async (event) => {
             applyUpdates,
           });
 
-          // Rotate only once the script and worker package are ready to send.
-          await db.update(workers).set({ configToken: encryptField(workerToken) })
-            .where(eq(workers.id, workerId));
           const result = await executeSSHCommand(sshTarget, `sudo bash -s`, script);
 
           // The script echoes the mTLS client key and the bouncer key on stdout;
@@ -322,8 +314,22 @@ export const POST: RequestHandler = route(async (event) => {
             return json({
               success: true,
               routingFetchFailed: true,
-              message: describeRoutingFetchFailure(routingFetch, endpoint),
+              message: describeRoutingFetchFailure(routingFetch, endpoint) +
+                (restartVm ? ' VM restart skipped because routing failed.' : ''),
               mtlsEnabled: hasCerts,
+            });
+          }
+
+          if (restartVm) {
+            const { restarted, recoveryVerified, warning } = await restartWorker((command, timeout) =>
+              executeSSHCommand(sshTarget, command, undefined, timeout), recoveryCheck(workerId));
+            forgetWorkerInfo(workerId);
+            return json({
+              success: true,
+              mtlsEnabled: hasCerts,
+              restarted,
+              recoveryVerified,
+              message: warning ? `Worker provisioned. ${warning}` : 'Worker provisioned and restarted.',
             });
           }
 

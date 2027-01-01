@@ -49,3 +49,26 @@ test('process liveness', () => {
   expect(processAlive(process.pid)).toBe(true);
   expect(processAlive(2 ** 22 + 12345)).toBe(false);
 });
+
+test('heartbeat errors retry briefly then terminate the owner at the stale deadline', () => {
+  // Exercise the real process.exit path in a separate disposable database.
+  const child = Bun.spawnSync([process.execPath, '--preload', './test/preload.ts', '-e', `
+    import { sqlite } from './src/lib/db/index';
+    import { holdInstanceLease, LEASE_STALE_MS } from './src/lib/server/instance-lease';
+    let heartbeat;
+    let time = 0;
+    globalThis.setInterval = fn => { heartbeat = fn; return { unref() {} }; };
+    Object.defineProperty(performance, 'now', { value: () => time });
+    await holdInstanceLease();
+    sqlite.run('PRAGMA query_only = ON');
+    time = LEASE_STALE_MS - 1;
+    heartbeat();
+    console.log('survived transient error');
+    time++;
+    heartbeat();
+    process.exit(99);
+  `]);
+  expect(child.stdout.toString()).toContain('survived transient error');
+  expect(child.stderr.toString()).toContain('Renewal deadline exceeded');
+  expect(child.exitCode).toBe(1);
+});

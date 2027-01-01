@@ -104,9 +104,13 @@ interface RunResult {
 /** Run ssh with an argv array. Never invokes a shell locally. */
 function runSSH(
   args: string[],
-  opts: { timeoutMs: number; input?: string },
+  opts: { timeoutMs: number; input?: string; signal?: AbortSignal },
 ): Promise<RunResult> {
   return new Promise((resolve) => {
+    if (opts.signal?.aborted) {
+      resolve({ stdout: '', stderr: 'Cancelled before SSH started', exitCode: 130 });
+      return;
+    }
     const child = spawn('ssh', args, { shell: false });
 
     let stdout = '';
@@ -115,7 +119,15 @@ function runSSH(
     let stderrBytes = 0;
     let settled = false;
 
+    function cancel() {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      child.kill('SIGKILL');
+      resolve({ stdout, stderr: 'SSH interrupted. Remote command may still be running.', exitCode: 130 });
+    }
     const timer = setTimeout(() => {
+      opts.signal?.removeEventListener('abort', cancel);
       if (settled) return;
       settled = true;
       child.kill('SIGKILL');
@@ -126,6 +138,7 @@ function runSSH(
       });
     }, opts.timeoutMs);
 
+    opts.signal?.addEventListener('abort', cancel, { once: true });
     child.stdout.on('data', (chunk: Buffer) => {
       stdoutBytes += chunk.length;
       if (stdoutBytes <= MAX_OUTPUT_BYTES) stdout += chunk.toString();
@@ -140,6 +153,7 @@ function runSSH(
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      opts.signal?.removeEventListener('abort', cancel);
       resolve({ stdout, stderr: err.message, exitCode: 1 });
     });
 
@@ -147,6 +161,7 @@ function runSSH(
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      opts.signal?.removeEventListener('abort', cancel);
       resolve({ stdout, stderr, exitCode: code ?? 1 });
     });
 
@@ -187,6 +202,8 @@ export async function executeSSHCommand(
   config: SSHConnectionConfig,
   command: string,
   stdinInput?: string,
+  timeoutMs = stdinInput ? 900_000 : 120_000,
+  signal?: AbortSignal,
 ): Promise<RunResult> {
   let tempKeyPath: string | null = null;
   try {
@@ -206,8 +223,9 @@ export async function executeSSHCommand(
     ];
 
     return await runSSH(args, {
-      timeoutMs: stdinInput ? 900_000 : 120_000,
+      timeoutMs,
       input: stdinInput,
+      signal,
     });
   } catch (error: any) {
     return { stdout: '', stderr: error?.message || 'SSH execution failed', exitCode: 1 };

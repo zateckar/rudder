@@ -41,7 +41,10 @@ read -r net_rx net_tx <<< "$(awk 'NR>2 && $1!~/lo:/{rx+=$2; tx+=$10} END{print r
 # Emitting zeros would claim "fully patched" for a host that was never scanned.
 patch_state=""
 if [ -r /var/lib/rudder/updates.json ]; then
-  cached=$(tr -d '{}\n' < /var/lib/rudder/updates.json)
+  # A reboot clears /run long before the next package scan.
+  reboot=0
+  [ -f /var/run/reboot-required ] && reboot=1
+  cached=$(tr -d '{}\n' < /var/lib/rudder/updates.json | sed -E "s/(\"reboot_required\":)[01]/\1$reboot/")
   case "$cached" in
     *updates_pending*) patch_state=",${cached}" ;;
   esac

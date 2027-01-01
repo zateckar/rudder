@@ -94,11 +94,17 @@ export async function holdInstanceLease(): Promise<void> {
   process.once('exit', () => {
     try { releaseInstanceLease(me.owner); } catch { /* the next holder waits for staleness */ }
   });
+  let renewedAt = performance.now();
   setInterval(() => {
     let taken: LeaseHolder | null;
     try {
       taken = claimInstanceLease(me);
+      renewedAt = performance.now();
     } catch (error) {
+      if (performance.now() - renewedAt >= LEASE_STALE_MS) {
+        console.error('[instance-lease] Renewal deadline exceeded. Exiting.', error);
+        process.exit(1);
+      }
       console.warn('[instance-lease] Heartbeat failed; retrying:', (error as Error).message);
       return;
     }

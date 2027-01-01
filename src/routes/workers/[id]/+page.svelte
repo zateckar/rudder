@@ -1,5 +1,6 @@
 <script lang="ts">
   import { formatBytes, formatUptime, timeAgo } from '#lib/format.ts';
+  import { hostCommands } from '#lib/host-terminal.ts';
   import { invalidateAll } from '$app/navigation';
   import { onDestroy, onMount } from 'svelte';
   import SshKeyPrompt from '#lib/components/SshKeyPrompt.svelte';
@@ -62,6 +63,7 @@
    * pending count is still reported either way.
    */
   let applyUpdates = $state(true);
+  let restartVm = $state(false);
 
   let metricsClient = $state<any[] | null>(null);
   let metricsLoading = $state(false);
@@ -777,6 +779,7 @@
   }
 
   function requestProvision() {
+    restartVm = false;
     showProvisionModal = true;
   }
 
@@ -789,23 +792,25 @@
       const res = await fetch('/api/workers/provision', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ workerId, sshPrivateKey: sshKey, applyUpdates }),
+        body: JSON.stringify({ workerId, sshPrivateKey: sshKey, applyUpdates, restartVm }),
       });
       const body = await res.json();
       if (body.success) {
-        // Provisioning can succeed while the worker still cannot fetch a single
-        if (body.routingFetchFailed) {
+        if (body.routingFetchFailed || body.restarted === false || body.recoveryVerified === false) {
           provisionMsg = 'Provisioned ⚠';
           provisionWarning = body.message;
         } else {
-          provisionMsg = 'Provisioned!';
+          provisionMsg = body.restarted ? 'Provisioned and restarted' : 'Provisioned!';
         }
-        setTimeout(() => invalidateAll(), 1500);
+        setTimeout(() => { void invalidateAll(); void loadSystemInfo(); }, 1500);
       } else {
         provisionMsg = body.error || 'Failed';
       }
     } catch (e: any) {
-      provisionMsg = e.message;
+      provisionMsg = 'Status unknown';
+      provisionWarning = restartVm
+        ? 'Connection lost. The VM may still restart. Check the worker before retrying.'
+        : e.message;
     } finally {
       provisioning = false;
     }
@@ -1004,10 +1009,13 @@
   let termHistory: string[] = [];
   let termHistIdx = -1;
 
+  let commands: ReturnType<typeof hostCommands> | undefined;
   let terminalGeneration = 0;
   const fitTerminal = () => termFit?.fit();
   function disposeTerminal() {
     terminalGeneration++;
+    commands?.close();
+    commands = undefined;
     if (typeof window !== 'undefined') window.removeEventListener('resize', fitTerminal);
     termInstance?.dispose();
     termInstance = null;
@@ -1056,8 +1064,21 @@
       termFit.fit();
 
       termInstance.write(`\x1b[1;32m${data.worker.name}\x1b[0m — Host Terminal\r\n`);
-      termInstance.write('Type commands and press Enter. Ctrl+L to clear.\r\n\r\n');
+      termInstance.write('Type commands and press Enter. Ctrl+L clears the screen. Ctrl+C cancels the local wait only.\r\n\r\n');
       showPrompt();
+
+      commands = hostCommands(async (command, signal) => {
+        const res = await fetch('/api/workers/' + workerId + '/terminal', {
+          method: 'POST', signal,
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ command, sshPrivateKey: terminalSshKey }),
+        });
+        const body = await res.json();
+        if (!res.ok || body.error || !Number.isInteger(body.exitCode)) {
+          throw new Error(body.error || 'Unknown command outcome');
+        }
+        return body;
+      }, text => termInstance.write(text), showPrompt);
 
       termInstance.onData((d: string) => {
         if (d === '\r') {
@@ -1068,9 +1089,8 @@
             termInstance.write('\b \b');
           }
         } else if (d === '\x03') {
-          termInstance.write('^C\r\n');
           termCmd = '';
-          showPrompt();
+          commands?.interrupt();
         } else if (d === '\x0c') {
           termInstance.write('\x1b[2J\x1b[H');
           termCmd = '';
@@ -1117,42 +1137,16 @@
     termInstance.write('$ ');
   }
 
-  async function runTermCmd() {
-    const generation = terminalGeneration;
+  function runTermCmd() {
     const cmd = termCmd.trim();
     termInstance.write('\r\n');
     termCmd = '';
     termHistIdx = -1;
-
-    if (!cmd) { showPrompt(); return; }
-    termHistory.push(cmd);
-    if (termHistory.length > 200) termHistory.shift();
-
-    if (cmd === 'clear') {
-      termInstance.write('\x1b[2J\x1b[H');
-      showPrompt();
-      return;
+    if (cmd) {
+      termHistory.push(cmd);
+      if (termHistory.length > 200) termHistory.shift();
     }
-
-    try {
-      const res = await fetch(`/api/workers/${workerId}/terminal`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ command: cmd, sshPrivateKey: terminalSshKey }),
-      });
-      const body = await res.json();
-      if (generation !== terminalGeneration) return;
-      if (body.error) {
-        termInstance.write(`\x1b[31m${body.error}\x1b[0m\r\n`);
-      } else {
-        if (body.stdout) termInstance.write(body.stdout.replace(/\n/g, '\r\n'));
-        if (body.stderr) termInstance.write(`\x1b[31m${body.stderr.replace(/\n/g, '\r\n')}\x1b[0m`);
-      }
-    } catch (e: any) {
-      if (generation !== terminalGeneration) return;
-      termInstance.write(`\x1b[31mError: ${e.message}\x1b[0m\r\n`);
-    }
-    showPrompt();
+    commands?.submit(cmd);
   }
 
   // SVG sparkline
@@ -1287,10 +1281,20 @@
   <label class="provision-option">
     <input type="checkbox" bind:checked={applyUpdates} />
     <span>
-      Install pending host security updates
+      Install pending host updates
       <em>
-        Re-provisioning is otherwise not a patching event — it refreshes configuration and container
-        images but leaves the host's packages where they are. Adds a few minutes. Never reboots.
+        Adds a few minutes. Leave unchecked to keep the current host packages.
+      </em>
+    </span>
+  </label>
+  <label class="provision-option">
+    <input type="checkbox" bind:checked={restartVm} />
+    <span>
+      Restart worker VM after provisioning
+      <em>
+        {#if systemInfo?.patch?.rebootRequired}A restart is pending.{/if}
+        This interrupts all applications on {data.worker.name}, even if no updates are installed.
+        Rudder waits up to five minutes for worker services to return.
       </em>
     </span>
   </label>
@@ -1301,7 +1305,7 @@
   workerId={workerId}
   title="Provision Worker"
   description="Paste the SSH private key for root access. This key is used only for this provisioning session and is <strong>never stored</strong> on the server."
-  submitLabel="Start Provisioning"
+  submitLabel={restartVm ? 'Re-provision and restart VM' : 'Start Provisioning'}
   onsubmit={provisionWorker}
   oncancel={() => showProvisionModal = false}
   extra={provisionOptions}
@@ -1492,7 +1496,7 @@
               {#if systemInfo.patch?.rebootRequired == null}
                 <span class="patch-unknown">not reported</span>
               {:else if systemInfo.patch.rebootRequired}
-                <span class="patch-warn" title="Rudder never reboots a worker — applications are running here.">yes</span>
+                <span class="patch-warn" title="Choose Re-provision and select Restart worker VM during a maintenance window.">yes</span>
               {:else}
                 no
               {/if}

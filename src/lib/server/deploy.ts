@@ -1,3 +1,5 @@
+import { k8sReplicas, withK8sReplicas } from './kubernetes';
+import { historicalConfiguration, deploymentConfiguration, planSnapshot } from './deploy/snapshot';
 /**
  * Shared deploy logic — used by both the deploy API endpoint and the webhook trigger.
  */
@@ -790,21 +792,23 @@ async function deployApplication(
   if (rollback && rollback.teamId !== app.teamId) {
     return { success: false, message: 'Team assignment changed; retry the rollback', statusCode: 409 };
   }
-  const originalConfiguration = { manifest: app.manifest, environment: app.environment, volumes: app.volumes };
+  const originalConfiguration = deploymentConfiguration(app);
+  if (rollback?.configuration.type && rollback.configuration.type !== app.type) {
+    return { success: false, statusCode: 409, message: 'Deployment format changed. Restore the original format before rollback.' };
+  }
   if (rollback) app = { ...app, ...rollback.configuration };
   if (options.replicas !== undefined) {
     if ((app.type !== 'single' && app.type !== 'k8s') || !Number.isInteger(options.replicas) || options.replicas < 1 || options.replicas > 10) {
       return { success: false, message: 'Scaling requires a single container or Kubernetes application and 1–10 replicas', statusCode: 400 };
     }
     app = { ...app, replicas: options.replicas };
-    if (app.type === 'k8s' && app.manifest) {
-      try {
-        const manifest = JSON.parse(app.manifest);
-        manifest.spec = { ...manifest.spec, replicas: options.replicas };
-        app = { ...app, manifest: JSON.stringify(manifest) };
-      } catch { /* YAML keeps its existing representation. */ }
+    if (app.type === 'k8s') {
+      try { app = { ...app, manifest: withK8sReplicas(app.manifest ?? '', options.replicas) }; }
+      catch (error) { return { success: false, message: (error as Error).message, statusCode: 400 }; }
     }
   }
+  const cutoverConfiguration = rollback?.configuration ?? (options.replicas === undefined ? undefined :
+    { replicas: app.replicas, ...(app.type === 'k8s' ? { manifest: app.manifest } : {}) });
   if (options.respectRuntimeIntent || options.automaticImageUpdate) {
     const stopped = await db.select({ id: containers.id }).from(containers)
       .where(and(eq(containers.applicationId, applicationId), eq(containers.state, 'active'), eq(containers.desiredStatus, 'stopped')))
@@ -1034,7 +1038,7 @@ async function deployApplication(
           try {
             const previous = db.select().from(deployments).where(eq(deployments.id, snapshot.id)).get()!;
             const prior = desiredState({
-              app: { ...app, manifest: previous.manifest, volumes: previous.volumes, environment: previous.environment },
+              app: { ...app, ...historicalConfiguration(previous, app.type) },
               worker, team, volumeRegistry: await resolveVolumeRegistry(previous.volumes),
             });
             for (const { planned } of prior.containers) {
@@ -1096,6 +1100,7 @@ async function deployApplication(
     applicationId: app.id,
     version: nextVersion,
     namedVolumes: [...namedVolumes],
+    planSnapshot: planSnapshot(app, plan.containers.length),
     manifest: app.manifest,
     environment: app.environment,
     volumes: app.volumes,
@@ -1328,7 +1333,7 @@ async function deployApplication(
       previousActive = superseded.filter((c) => c.state === 'active');
       // Durable boot exclusion precedes demotion, including on Podman 4.9.
       for (const row of superseded) await suppressDisplacedRestart(podmanClient, row);
-      commitGenerationCutover(worker.id, [...newRowIds], previousActive.map((c) => c.id), deploymentId, app.id, 'running', rollback?.configuration);
+      commitGenerationCutover(worker.id, [...newRowIds], previousActive.map((c) => c.id), deploymentId, app.id, 'running', cutoverConfiguration);
       cutoverCommitted = true;
       // Traffic has already moved to the new generation, so a failure restoring
       // its restart policy must not fail a deploy that is serving. It is logged
@@ -1354,7 +1359,7 @@ async function deployApplication(
           // roles, then confirm exclusion before destroying a possible backend.
           const candidateRows = db.select().from(containers).where(inArray(containers.id, [...newRowIds])).all();
           for (const row of candidateRows) await suppressContainerRestart(podmanClient, row);
-          revertGenerationCutover(worker.id, previousActive.map((c) => c.id), [...newRowIds], deploymentId, app.id, app.desiredStatus, rollback && originalConfiguration);
+          revertGenerationCutover(worker.id, previousActive.map((c) => c.id), [...newRowIds], deploymentId, app.id, app.desiredStatus, cutoverConfiguration && originalConfiguration);
           cutoverCommitted = false;
           awaitingExclusion = true;
           await handoff.restore(podmanClient);
@@ -1414,14 +1419,8 @@ async function deployApplication(
     // Mark deployment as succeeded, recording what actually ran. Null when no
     // image reported a digest — an honest "unknown" that rollback falls back
     // from, rather than the tag masquerading as provenance.
-    // A scale is written here and nowhere earlier: a deploy that fails must not
-    // leave the row saying N replicas while one runs. The k8s manifest carries
-    // its own replica count, so it moves with the column.
-    const scale = options.replicas !== undefined
-      ? { replicas: options.replicas, ...(app.type === 'k8s' ? { manifest: app.manifest } : {}) }
-      : {};
     db.transaction((tx) => {
-      tx.update(applications).set({ ...rollback?.configuration, ...scale, desiredStatus: 'running', updatedAt: new Date() })
+      tx.update(applications).set({ ...cutoverConfiguration, desiredStatus: 'running', updatedAt: new Date() })
         .where(eq(applications.id, applicationId)).run();
       tx.update(deployments)
         .set({
@@ -1550,31 +1549,27 @@ async function deployApplication(
  * user commits rather than implied by how long the button takes.
  */
 export async function fastRollbackTargets(applicationId: string): Promise<string[]> {
-  const rows = await db
-    .select({ deploymentId: containers.deploymentId, status: containers.status })
-    .from(containers)
-    .where(and(eq(containers.applicationId, applicationId), eq(containers.state, 'draining')))
-    .all();
-
-  // A row is not a container. The fleet sweep writes `missing` when Podman has
-  // no container with that id, and a row in that state used to be offered here
-  // regardless — so the history showed "rolls back in seconds" for a generation
-  // that would 404 on the first `startContainer`. A false promise is worst at
-  // exactly the moment it gets called in.
-  //
-  // Rejected per deployment rather than per row: a generation is only rollable
-  // if *all* of its containers are still there. Half a generation restarting is
-  // not a rollback.
-  const absent = new Set(
-    rows.filter((r) => isAbsent(r.status)).map((r) => r.deploymentId),
-  );
-  return [
-    ...new Set(
-      rows
-        .map((r) => r.deploymentId)
-        .filter((d): d is string => !!d && !absent.has(d)),
-    ),
-  ];
+  const app = db.select().from(applications).where(eq(applications.id, applicationId)).get();
+  if (!app) return [];
+  const rows = db.select({
+    id: containers.deploymentId, status: containers.status, workerId: containers.workerId,
+    retainedAt: containers.retainedAt, updatedAt: containers.updatedAt, snapshot: deployments.planSnapshot,
+  }).from(containers).leftJoin(deployments, eq(deployments.id, containers.deploymentId))
+    .where(and(eq(containers.applicationId, applicationId), eq(containers.state, 'draining'))).all();
+  // A deleted row and a missing runtime are equally incomplete. Older
+  // deployments lack a count and can only be checked against surviving rows.
+  const groups = new Map<string, { count: number; expected?: number; eligible: boolean }>();
+  const now = new Date();
+  for (const row of rows) {
+    if (!row.id) continue;
+    const group = groups.get(row.id) ?? { count: 0, expected: row.snapshot?.containerCount, eligible: true };
+    group.count++;
+    if (isAbsent(row.status) || row.workerId !== app.workerId ||
+        retentionExpired(app, row.retainedAt ?? row.updatedAt, now)) group.eligible = false;
+    groups.set(row.id, group);
+  }
+  return [...groups].flatMap(([id, group]) =>
+    group.eligible && (group.expected === undefined || group.count === group.expected) ? [id] : []);
 }
 
 /**
@@ -1638,19 +1633,23 @@ export async function executeFastRollback(
         if (!execution) return rollbackWithinLock(currentApp, worker, applicationId, targetDeploymentId, reportProgress);
 
         const { source, userId } = execution;
-        const configuration = { manifest: source.manifest, environment: source.environment, volumes: source.volumes };
+        if (source.planSnapshot && source.planSnapshot.type !== currentApp.type) {
+          return { success: false, statusCode: 409, message: 'Deployment format changed. Restore the original format before rollback.' };
+        }
+        const configuration = historicalConfiguration(source, currentApp.type);
         const lastDeployment = db.select({ version: deployments.version }).from(deployments)
           .where(eq(deployments.applicationId, applicationId)).orderBy(desc(deployments.version)).get();
         const deploymentId = crypto.randomUUID();
         db.insert(deployments).values({
-          ...configuration, id: deploymentId, applicationId, version: (lastDeployment?.version ?? 0) + 1,
+          manifest: source.manifest, environment: source.environment, volumes: source.volumes,
+          planSnapshot: source.planSnapshot, id: deploymentId, applicationId, version: (lastDeployment?.version ?? 0) + 1,
           namedVolumes: source.namedVolumes, image: source.image, imageDigest: source.imageDigest, status: 'pending', deployedBy: userId, createdAt: new Date(),
         }).run();
         reportProgress?.('preparing', deploymentId);
 
         let result: DeployResult;
         try {
-          result = await rollbackWithinLock(currentApp, worker, applicationId, targetDeploymentId, reportProgress, configuration, deploymentId);
+          result = await rollbackWithinLock(currentApp, worker, applicationId, targetDeploymentId, reportProgress, configuration, deploymentId, source.planSnapshot?.containerCount);
         } catch (error) {
           const committed = db.select({ cutoverAt: deployments.cutoverAt }).from(deployments)
             .where(eq(deployments.id, deploymentId)).get()?.cutoverAt;
@@ -1666,7 +1665,7 @@ export async function executeFastRollback(
           finishedAt: new Date(),
         }).where(eq(deployments.id, deploymentId)).run();
         return { ...result, deploymentId };
-      }, execution && { manifest: execution.source.manifest, environment: execution.source.environment }),
+      }, execution && historicalConfiguration(execution.source, app.type)),
     );
   } catch (e) {
     if (e instanceof LockError) return busyResult(worker.name);
@@ -1683,6 +1682,7 @@ async function rollbackWithinLock(
   reportProgress?: ReportOperationProgress,
   configuration?: DeploymentConfiguration,
   deploymentId?: string,
+  expectedCount?: number,
 ): Promise<DeployResult> {
   const retained = await db
     .select()
@@ -1695,6 +1695,9 @@ async function rollbackWithinLock(
       ),
     )
     .all();
+  if (expectedCount !== undefined && retained.length !== expectedCount) {
+    return { success: false, message: 'Incomplete retained generation. Redeploy the recorded plan.', statusCode: 409 };
+  }
   if (retained.length === 0) {
     return { success: false, message: 'That version is no longer on the worker', statusCode: 409 };
   }
@@ -1743,21 +1746,19 @@ async function rollbackWithinLock(
 /**
  * The replica count a retained generation ran with, for a fast rollback to restore.
  *
- * The deployment row does not record one, so it is read from what the generation
- * kept: a single-container generation has one retained container per replica,
- * and a Kubernetes manifest carries `spec.replicas`. Anything else has no record,
- * and the column is left as it is.
+ * New history records capacity. Legacy single-container generations have
+ * one retained member per replica. Kubernetes stores the count in its spec.
  */
 export function replicasOfRetainedGeneration(
   app: Pick<typeof applications.$inferSelect, 'type' | 'manifest'>,
   retained: ReadonlyArray<unknown>,
   configuration?: DeploymentConfiguration,
 ): number | undefined {
+  if (configuration?.replicas !== undefined) return configuration.replicas;
   if (app.type === 'single') return retained.length > 0 ? retained.length : undefined;
   if (app.type === 'k8s') {
     try {
-      const replicas = JSON.parse(configuration?.manifest ?? app.manifest ?? '')?.spec?.replicas ?? 1;
-      return Number.isInteger(replicas) && replicas >= 1 ? replicas : undefined;
+      return k8sReplicas(configuration?.manifest ?? app.manifest ?? '');
     } catch {
       return undefined;
     }
@@ -1858,7 +1859,7 @@ async function rollbackWithClient(
       // rollback wrote one, and the replica count when it was restored.
       const originalConfiguration = restored
         ? {
-          ...(configuration ? { manifest: app.manifest, environment: app.environment, volumes: app.volumes } : {}),
+          ...(configuration ? deploymentConfiguration(app) : {}),
           ...(replicas !== undefined ? { replicas: app.replicas } : {}),
         }
         : undefined;

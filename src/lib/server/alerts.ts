@@ -13,7 +13,8 @@ import {
   containers,
   workers,
 } from '#lib/db/schema.ts';
-import { eq, and, desc, gte, inArray, isNotNull } from 'drizzle-orm';
+import { mapWithConcurrency } from './concurrency';
+import { asc, lte, eq, and, desc, gte, inArray, isNotNull } from 'drizzle-orm';
 import { sendNotification } from './notifications';
 import { numericSetting } from './settings';
 import { getIntervalMs } from './metrics';
@@ -44,7 +45,7 @@ export async function evaluateAlerts(): Promise<void> {
     return;
   }
 
-  if (rules.length === 0) return;
+  if (rules.length === 0) return drainAlertDeliveries();
 
   const intervalMs = await getIntervalMs().catch(() => 60_000);
   const maxGap = STALE_METRIC_INTERVALS * intervalMs;
@@ -56,6 +57,7 @@ export async function evaluateAlerts(): Promise<void> {
       console.error(`[alerts] Error evaluating rule "${rule.name}" (${rule.id}):`, e);
     }
   }
+  await drainAlertDeliveries();
 }
 
 // ── Scheduler ───────────────────────────────────────────────────────────────
@@ -98,6 +100,10 @@ export function startAlertEvaluation(): void {
   // Same delay as the metrics collector: let database initialization finish,
   // and let the first collection put something there to evaluate.
   setTimeout(alertLoop, 10_000).unref?.();
+  // Retry independently even if administrators run evaluation only once an hour.
+  setInterval(() => {
+    void drainAlertDeliveries().catch(error => console.error('[alerts] Delivery queue error:', error));
+  }, 10_000).unref?.();
 }
 
 type AlertRule = typeof alertRules.$inferSelect;
@@ -127,53 +133,76 @@ async function evaluateRule(rule: AlertRule, maxGap: number): Promise<void> {
   // Threshold exceeded — create alert event
   const metricValue = breach.value;
   const message = buildAlertMessage(rule, metricValue, breach.label);
-  const severity = getSeverity(rule, metricValue);
-
-  const eventId = crypto.randomUUID();
   const now = new Date();
-
-  await db.insert(alertEvents).values({
-    id: eventId,
-    ruleId: rule.id,
-    resourceType: rule.resourceType,
-    resourceId: rule.resourceId,
-    metric: rule.metric,
-    value: metricValue,
-    threshold: rule.threshold,
-    message,
-    acknowledged: false,
-    createdAt: now,
+  const inserted = db.transaction(tx => {
+    const current = tx.select().from(alertRules).where(eq(alertRules.id, rule.id)).get();
+    // Two evaluations can overlap while loading the samples. Do not enqueue a
+    // stale rule or a second event if another evaluation won that race.
+    if (!current?.enabled || current.channelId !== rule.channelId ||
+        current.updatedAt.getTime() !== rule.updatedAt.getTime() ||
+        (current.lastTriggeredAt && now.getTime() - current.lastTriggeredAt.getTime() < REPEAT_ALERT_INTERVAL_MS)) return false;
+    tx.insert(alertEvents).values({
+      id: crypto.randomUUID(), ruleId: rule.id, resourceType: rule.resourceType,
+      resourceId: rule.resourceId, metric: rule.metric, value: metricValue,
+      threshold: rule.threshold, message, acknowledged: false, createdAt: now,
+      deliveryChannelId: rule.channelId, deliveryAttempts: rule.channelId ? 0 : null,
+      deliveryDueAt: rule.channelId ? now : null,
+    }).run();
+    tx.update(alertRules).set({ lastTriggeredAt: now }).where(eq(alertRules.id, rule.id)).run();
+    return true;
   });
+  if (inserted) console.log(`[alerts] Rule "${rule.name}" triggered: ${message}`);
+}
 
-  console.log(`[alerts] Rule "${rule.name}" triggered: ${message}`);
-
-  // Send notification through the linked channel
-  if (rule.channelId) {
-    const channel = await db.select().from(notificationChannels)
-      .where(eq(notificationChannels.id, rule.channelId))
-      .get();
-
-    if (channel) {
+// Persist the next deadline *before* sending. A crash can mean an ambiguous
+// external outcome, but never an unbounded retry or a second alert event.
+const RETRY_MS = [30_000, 120_000];
+let delivering = false;
+export async function drainAlertDeliveries(now = new Date(), send = sendNotification): Promise<void> {
+  if (delivering) return;
+  delivering = true;
+  try {
+    const due = db.select({ id: alertEvents.id }).from(alertEvents)
+      .where(lte(alertEvents.deliveryDueAt, now)).orderBy(asc(alertEvents.deliveryDueAt)).limit(32).all();
+    await mapWithConcurrency(due, 4, async ({ id }) => {
+      const job = db.transaction(tx => {
+        const event = tx.select().from(alertEvents)
+          .where(and(eq(alertEvents.id, id), lte(alertEvents.deliveryDueAt, now))).get();
+        if (!event) return;
+        const rule = event.ruleId && tx.select().from(alertRules).where(eq(alertRules.id, event.ruleId)).get();
+        const channel = event.deliveryChannelId && tx.select().from(notificationChannels)
+          .where(eq(notificationChannels.id, event.deliveryChannelId)).get();
+        const previous = event.deliveryAttempts ?? 0;
+        if (!rule || !rule.enabled || !channel || !channel.enabled || rule.channelId !== channel.id ||
+            event.acknowledged || previous > RETRY_MS.length) {
+          tx.update(alertEvents).set({ deliveryDueAt: null }).where(eq(alertEvents.id, id)).run();
+          return;
+        }
+        const delay = RETRY_MS[previous];
+        tx.update(alertEvents).set({
+          deliveryAttempts: previous + 1,
+          deliveryDueAt: delay ? new Date(now.getTime() + delay) : null,
+        }).where(eq(alertEvents.id, id)).run();
+        return { channel, event, rule, delay };
+      });
+      if (!job) return;
+      const { event, channel, rule, delay } = job;
+      let sent = false;
       try {
-        await sendNotification(channel, {
-          title: `Alert: ${rule.name}`,
-          message,
-          severity,
+        sent = await send(channel, {
+          title: `Alert: ${rule.name}`, message: event.message,
+          severity: getSeverity(event, event.value),
         });
-      } catch (e) {
-        console.error(`[alerts] Notification for rule "${rule.name}" failed:`, (e as any)?.message ?? e);
+      } catch (error) {
+        console.error(`[alerts] Delivery failed for event ${id}`, error);
       }
-    } else {
-      console.warn(`[alerts] Channel ${rule.channelId} not found for rule "${rule.name}"`);
-    }
-  }
-
-  // Written after the send attempt rather than before it. A channel that keeps
-  // failing still counts as an attempt: were the timestamp left unset, every
-  // cycle would write a fresh alert event for the same fault.
-  await db.update(alertRules)
-    .set({ lastTriggeredAt: new Date() })
-    .where(eq(alertRules.id, rule.id));
+      if (sent) {
+        db.update(alertEvents).set({ deliveryDueAt: null }).where(eq(alertEvents.id, id)).run();
+      } else if (!delay) {
+        console.error(`[alerts] Delivery exhausted for event ${id}`);
+      }
+    });
+  } finally { delivering = false; }
 }
 
 /** The member of the rule's scope breaching the threshold furthest, or null. */

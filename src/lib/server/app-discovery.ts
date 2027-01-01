@@ -373,6 +373,8 @@ export async function adoptContainers(
           id: deploymentId,
           applicationId,
           version: 1,
+          planSnapshot: { version: 1, type: 'single', containerCount: 1, replicas: 1,
+            restartPolicy: restartPolicyFromContainer(inspect), healthcheck: null, exposedPorts: null },
           manifest: image,
           environment: environmentFromContainer(inspect),
           volumes: volumesFromContainer(inspect),

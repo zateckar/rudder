@@ -6,6 +6,7 @@
  * the HTTP server merely dispatches to them. See `./registry.ts` for why the
  * upgrade cannot be handled in a `+server.ts`.
  */
+import { hostCommands } from '#lib/host-terminal.ts';
 import type { IncomingMessage } from 'http';
 import type { WebSocket } from 'ws';
 import { db } from '#lib/db/index.ts';
@@ -134,48 +135,44 @@ async function handleHostTerminal(ws: WebSocket, sshConfig: SSHConnectionConfig)
       `do not carry over. Chain with && for multi-step commands.\x1b[0m\r\n$ `,
   );
 
+  const write = (text: string) => { if (ws.readyState === ws.OPEN) ws.send(text); };
+  const commands = hostCommands(
+    (command, signal) => executeSSHCommand(sshConfig, command, undefined, undefined, signal),
+    write, () => write('$ '),
+  );
+  ws.once('close', commands.close);
   let currentCommand = '';
-
-  ws.on('message', async (raw) => {
-    const input = raw.toString();
-
-    for (const char of input) {
+  let afterCR = false;
+  ws.on('message', raw => {
+    for (const char of raw.toString()) {
+      if (afterCR && char === '\n') { afterCR = false; continue; }
+      afterCR = char === '\r';
       if (char === '\r' || char === '\n') {
-        ws.send('\r\n');
-        const trimmed = currentCommand.trim();
-
-        if (trimmed === 'clear') {
-          ws.send('\x1b[2J\x1b[H');
-          currentCommand = '';
-          ws.send('$ ');
-          return;
-        }
-
-        if (trimmed) {
-          try {
-            const result = await executeSSHCommand(sshConfig, trimmed);
-            if (result.stdout) ws.send(result.stdout.replace(/\n/g, '\r\n'));
-            if (result.stderr) ws.send(`\x1b[31m${result.stderr.replace(/\n/g, '\r\n')}\x1b[0m`);
-          } catch (error: any) {
-            ws.send(`\x1b[31mError: ${error.message}\r\n\x1b[0m`);
-          }
-        }
+        write('\r\n');
+        const command = currentCommand.trim();
         currentCommand = '';
-        ws.send('$ ');
+        commands.submit(command);
       } else if (char === '\x7f' || char === '\b') {
-        if (currentCommand.length > 0) {
+        if (currentCommand.length) {
           currentCommand = currentCommand.slice(0, -1);
-          ws.send('\b \b');
+          write('\b \b');
         }
       } else if (char === '\x03') {
         currentCommand = '';
-        ws.send('^C\r\n$ ');
+        commands.interrupt();
       } else if (char === '\x04') {
-        ws.send('\r\nlogout\r\n');
+        commands.close();
+        write('\r\nlogout\r\n');
         ws.close(1000, 'User disconnected');
+        return;
       } else if (char >= ' ') {
         currentCommand += char;
-        ws.send(char);
+        if (currentCommand.length > 10_000) {
+          commands.close();
+          ws.close(1009, 'Command exceeds 10000 characters');
+          return;
+        }
+        write(char);
       }
     }
   });

@@ -167,6 +167,7 @@ export const schemas = {
      * reported in the log.
      */
     applyUpdates: z.boolean().default(true),
+    restartVm: z.boolean().default(false),
   }),
 
   terminalCommand: z.object({

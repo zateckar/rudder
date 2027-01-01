@@ -7,9 +7,10 @@
  * endpoint drifting apart.
  */
 import { db } from '#lib/db/index.ts';
-import { workers } from '#lib/db/schema.ts';
+import { workers, workerConfigCandidates } from '#lib/db/schema.ts';
 import { eq } from 'drizzle-orm';
-import { decryptField } from '#lib/server/encryption.ts';
+import { decryptField, encrypt } from '#lib/server/encryption.ts';
+import { generateConfigToken } from './worker-config-endpoint';
 import { timingSafeEqual } from 'crypto';
 
 /** Constant-time compare that does not leak length through an early return. */
@@ -53,16 +54,44 @@ export async function authenticateWorker(
   workerId: string,
   request: Request,
 ): Promise<Pick<typeof workers.$inferSelect, 'id'> | null> {
-  const presented = presentedToken(request);
-  if (!presented) return null;
+  return workerCredentialMatches(workerId, presentedToken(request)) ? { id: workerId } : null;
+}
 
-  const worker = await db.select({
-    id: workers.id, configToken: workers.configToken,
-  }).from(workers).where(eq(workers.id, workerId)).get();
-  if (!worker?.configToken) return null;
+function candidateFor(workerId: string) {
+  return db.select().from(workerConfigCandidates).where(eq(workerConfigCandidates.workerId, workerId)).get();
+}
 
-  const expected = decryptField(worker.configToken);
-  if (!expected || !tokensMatch(presented, expected)) return null;
+/** SSH may have installed the candidate even when its response was lost.
+ * Until an acknowledgement proves which token works, never replace either. */
+export function stageWorkerToken(workerId: string): string {
+  const pending = candidateFor(workerId);
+  if (pending) {
+    const token = decryptField(pending.token);
+    if (!token || !/^[0-9a-f]{64}$/.test(token)) throw new Error('Pending worker token is unreadable.');
+    return token;
+  }
+  const token = generateConfigToken();
+  db.insert(workerConfigCandidates).values({ workerId, token: encrypt(token) }).run();
+  return token;
+}
 
-  return { id: worker.id };
+export function workerCredentialMatches(workerId: string, presented: string): boolean {
+  if (!presented) return false;
+  const worker = db.select({ configToken: workers.configToken })
+    .from(workers).where(eq(workers.id, workerId)).get();
+  if (!worker) return false;
+  const current = decryptField(worker.configToken);
+  if (current && tokensMatch(presented, current)) return true;
+  const candidate = decryptField(candidateFor(workerId)?.token);
+  return !!candidate && tokensMatch(presented, candidate);
+}
+
+/** Called inside the same synchronous transaction that commits the route hash. */
+export function promoteAcknowledgedToken(workerId: string, presented: string): void {
+  const candidate = candidateFor(workerId);
+  if (!candidate) return;
+  const token = decryptField(candidate.token);
+  if (!token || !tokensMatch(presented, token)) return;
+  db.update(workers).set({ configToken: candidate.token }).where(eq(workers.id, workerId)).run();
+  db.delete(workerConfigCandidates).where(eq(workerConfigCandidates.workerId, workerId)).run();
 }

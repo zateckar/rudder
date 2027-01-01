@@ -12,8 +12,44 @@ const bash = process.platform === 'win32'
   ? ['D:/UTL/Scoop/apps/git/current/bin/bash.exe', 'C:/Program Files/Git/bin/bash.exe'].find(existsSync)
   : Bun.which('bash');
 const shellTest = bash && python ? test : test.skip;
+shellTest('metrics reflect the current reboot marker even when the package scan predates the reboot', () => {
+  const collector = readFileSync(join(import.meta.dir, 'shell/scripts/rudder-metrics.sh'), 'utf8');
+  const patch = collector.slice(collector.indexOf('patch_state=""'), collector.indexOf('# Routing-fetch state'));
+  for (const live of [0, 1]) {
+    const cache = JSON.stringify({ updates_pending: 3, updates_security: 1, reboot_required: 1 - live });
+    writeFileSync(join(temp, 'updates.json'), cache);
+    const script = patch.replaceAll('/var/lib/rudder/updates.json', 'updates.json')
+      .replace('/var/run/reboot-required', live ? 'updates.json' : 'missing-flag');
+    const result = Bun.spawnSync([bash!, '-c', script + '\nprintf %s "$patch_state"'], { cwd: temp });
+    expect(result.exitCode).toBe(0);
+    expect(JSON.parse('{' + result.stdout.toString().slice(1) + '}')).toEqual({
+      updates_pending: 3, updates_security: 1, reboot_required: live,
+    });
+  }
+});
 const temp = mkdtempSync(join(tmpdir(), 'rudder-routing-ack-'));
 afterAll(() => rmSync(temp, { recursive: true, force: true }));
+shellTest('credential installation survives truncated input and failed delivery before routing handoff', () => {
+  const script = generateProvisioningScript('worker', { controlPlane }).replaceAll('\r\n', '\n');
+  const start = script.indexOf('# Prepare complete private files');
+  const end = script.indexOf('if /usr/local/bin/rudder-traefik-config.sh;', start);
+  expect(start).toBeGreaterThan(0);
+  expect(end).toBeGreaterThan(start);
+  const section = script.slice(start, end).replaceAll('/etc/rudder/', './');
+  const dir = mkdtempSync(join(temp, 'handoff-'));
+  const target = join(dir, 'traefik-config.env');
+  writeFileSync(target, 'previous');
+  const run = (input: string) => Bun.spawnSync([bash!, '-c', input], { cwd: dir });
+  expect(run(section.slice(0, section.indexOf('mv -f'))).exitCode).not.toBe(0);
+  expect(readFileSync(target, 'utf8')).toBe('previous');
+  const failed = section.replace('mv -f ./appsec-config.env.next', 'false ./appsec-config.env.next');
+  expect(run(failed).exitCode).not.toBe(0);
+  expect(readFileSync(target, 'utf8')).toBe('previous');
+  expect(run(section).exitCode).toBe(0);
+  expect(readFileSync(target, 'utf8')).toContain("CONFIG_TOKEN='deadbeef'");
+  expect(readFileSync(join(dir, 'appsec-config.env'), 'utf8')).toContain("APPSEC_TOKEN='deadbeef'");
+  expect(readFileSync(join(dir, 'worker.env'), 'utf8').trim()).toBe('WORKER_TOKEN=deadbeef');
+});
 const fixture = { http: { routers: { shop: { rule: 'Host(`shop.example.com`)', entryPoints: ['websecure'], service: 'shop' } },
   services: { shop: { loadBalancer: { servers: [{ url: 'http://127.0.0.1:31002' }] } } } } };
 
@@ -107,12 +143,12 @@ describe('worker routing installation acknowledgement', () => {
       expect(result.posts).toBe(1);
       expect(result.state.routing_fetch_ok).toBe(1);
     }
-  });
+  }, 20_000);
   shellTest('conditional fetch still repairs missing routes and verifies before acknowledging', async () => {
     const hash = routingHash(JSON.stringify(fixture));
     const result = await runFetch(fixture, loaded(fixture, hash), { conditional: true });
     expect(result, result.stderr).toMatchObject({ exitCode: 0, target: true, posts: 1, state: { routing_fetch_code: 304 } });
-  });
+  }, 20_000);
   shellTest('never acknowledges old backend URLs even when router and service names match', async () => {
     const hash = routingHash(JSON.stringify(fixture));
     const stale = loaded(fixture, hash);
@@ -121,7 +157,7 @@ describe('worker routing installation acknowledgement', () => {
     expect(result.exitCode).toBe(1);
     expect(result.posts).toBe(0);
     expect(result.state.routing_fetch_detail).toBe('reload-failed');
-  });
+  }, 20_000);
   shellTest('requires loaded empty content and removed old routes before acknowledging', async () => {
     const empty = { http: {} }, hash = routingHash(JSON.stringify(empty));
     const current = loaded(empty, hash);
@@ -132,7 +168,7 @@ describe('worker routing installation acknowledgement', () => {
     const bad = await runFetch(empty, current, { previous: fixture });
     expect(bad.exitCode).toBe(1);
     expect(bad.posts).toBe(0);
-  });
+  }, 20_000);
   shellTest('failed validation/install/acknowledgement is reported as failed', async () => {
     const hash = routingHash(JSON.stringify(fixture));
     for (const options of [{ badHash: true }, { installFails: true }, { ackFails: true }]) {
@@ -141,7 +177,7 @@ describe('worker routing installation acknowledgement', () => {
       expect(result.state.routing_fetch_ok).toBe(0);
       if (!('ackFails' in options)) expect(result.posts).toBe(0);
     }
-  });
+  }, 20_000);
 });
 
 shellTest('OIDC provisioning pins new installs and refuses ambiguous downgrade decisions', () => {

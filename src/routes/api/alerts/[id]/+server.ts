@@ -9,7 +9,7 @@ import { json } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
 import { db } from '#lib/db/index.ts';
 import { alertRules, alertEvents, notificationChannels } from '#lib/db/schema.ts';
-import { eq } from 'drizzle-orm';
+import { and, eq, isNotNull } from 'drizzle-orm';
 import { requireAdminUser, route } from '#lib/server/auth.ts';
 
 export const PATCH: RequestHandler = route(async ({ params, request, locals }) => {
@@ -33,7 +33,14 @@ export const PATCH: RequestHandler = route(async ({ params, request, locals }) =
   if (updates.channelId === '') updates.channelId = null;
   if (updates.resourceId === '') updates.resourceId = null;
 
-  await db.update(alertRules).set(updates).where(eq(alertRules.id, id));
+  db.transaction(tx => {
+    tx.update(alertRules).set(updates).where(eq(alertRules.id, id)).run();
+    if (body.channelId !== undefined || body.enabled === false) {
+      tx.update(alertEvents).set({ deliveryDueAt: null }).where(and(
+        eq(alertEvents.ruleId, id), isNotNull(alertEvents.deliveryDueAt),
+      )).run();
+    }
+  });
 
   return json({ success: true });
 });

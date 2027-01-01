@@ -1182,9 +1182,17 @@
   async function saveLimits() {
     if (!selectedContainerForLimits) return;
     const options: any = { pullImage: false };
+    if (!limitMemory && !limitCpuQuota) {
+      showToast('error', 'Enter a memory or CPU limit.');
+      return;
+    }
     if (limitMemory) {
       const match = limitMemory.match(/^(\d+(?:\.\d+)?)\s*([kmgKMG]?)$/i);
-      if (match) {
+      if (!match || Number(match[1]) <= 0) {
+        showToast('error', 'Enter a positive memory limit such as 512m.');
+        return;
+      }
+      {
         let val = parseFloat(match[1]);
         const u = match[2].toLowerCase();
         if (u === 'k') val *= 1024;
@@ -1194,7 +1202,11 @@
       }
     }
     if (limitCpuQuota) {
-      options.cpuQuota = parseFloat(limitCpuQuota) * 100000;
+      if (!Number.isFinite(Number(limitCpuQuota)) || Number(limitCpuQuota) < 0.01) {
+        showToast('error', 'Enter at least 0.01 CPU cores.');
+        return;
+      }
+      options.cpuQuota = Math.round(Number(limitCpuQuota) * 100000);
       options.cpuPeriod = 100000;
     }
     showLimitsModal = false;
@@ -1247,7 +1259,7 @@
   let scaleBusy = $state(false);
 
   $effect(() => {
-    scaleTarget = data.application.replicas ?? 1;
+    scaleTarget = data.scalableReplicas ?? 1;
   });
 
   async function scaleApp() {
@@ -1535,9 +1547,9 @@
       <span class="header-sep" aria-hidden="true"></span>
     {/if}
     <a href="/applications/{data.application.id}/edit" class="btn-header btn-secondary">Edit</a>
-    {#if data.application.type === 'single'}
-      <button class="btn-header btn-secondary" onclick={() => { scaleTarget = data.application.replicas ?? 1; showScaleModal = true; }} disabled={operationRunning} title="Scale application replicas">
-        Scale ({data.application.replicas ?? 1})
+    {#if data.scalableReplicas !== null}
+      <button class="btn-header btn-secondary" onclick={() => { scaleTarget = data.scalableReplicas ?? 1; showScaleModal = true; }} disabled={operationRunning} title="Scale application replicas">
+        Scale ({data.scalableReplicas ?? 1})
       </button>
     {/if}
     <button class="btn-header btn-secondary" onclick={() => { templateName = ''; templateDesc = ''; templateError = ''; showTemplateModal = true; }} title="Save this application as a reusable template">
@@ -2662,18 +2674,18 @@
 
 <!-- ── Limits modal ───────────────────────────────────────────────────── -->
 <Modal bind:open={showLimitsModal} title="Update Resource Limits">
-  <p class="help-text">Limits will be applied by recreating the container (no image pull).</p>
+  <p class="help-text">Changes apply in place to this container. A future deployment uses the application configuration.</p>
   <div class="form-group">
     <label for="limitMemory">Memory Limit (e.g. 512m, 1g)</label>
-    <input id="limitMemory" type="text" bind:value={limitMemory} placeholder="Leave empty for no limit" />
+    <input id="limitMemory" type="text" bind:value={limitMemory} placeholder="Leave empty to keep current limit" />
   </div>
   <div class="form-group">
     <label for="limitCpuQuota">CPU Limit (e.g. 0.5 for half a core, 2 for 2 cores)</label>
-    <input id="limitCpuQuota" type="text" bind:value={limitCpuQuota} placeholder="Leave empty for no limit" />
+    <input id="limitCpuQuota" type="text" bind:value={limitCpuQuota} placeholder="Leave empty to keep current limit" />
   </div>
   <div class="modal-actions">
     <button class="btn-secondary" onclick={() => showLimitsModal = false} title="Close without applying limits">Cancel</button>
-    <button class="btn-primary" onclick={saveLimits} title="Apply resource limits by recreating the container">Apply Limits</button>
+    <button class="btn-primary" onclick={saveLimits} title="Update resource limits in place">Apply Limits</button>
   </div>
 </Modal>
 
@@ -2727,20 +2739,20 @@
 
 <!-- ── Scale modal ────────────────────────────────────────────────── -->
 <Modal bind:open={showScaleModal} title="Scale Application">
-  <p class="help-text">Set the number of container replicas for <strong>{data.application.name}</strong>. Traefik will load-balance across all replicas.</p>
+  <p class="help-text">Set the number of workload replicas for <strong>{data.application.name}</strong>. Traefik will load-balance across all replicas.</p>
   <div class="form-group">
     <label for="scaleReplicas">Replicas</label>
     <input id="scaleReplicas" type="number" bind:value={scaleTarget} min="1" max="10" />
     <p class="scale-hint">
-      Current: {data.application.replicas ?? 1} replica{(data.application.replicas ?? 1) !== 1 ? 's' : ''}
-      {#if scaleTarget !== (data.application.replicas ?? 1)}
+      Current: {data.scalableReplicas ?? 1} replica{(data.scalableReplicas ?? 1) !== 1 ? 's' : ''}
+      {#if scaleTarget !== (data.scalableReplicas ?? 1)}
         &rarr; {scaleTarget} replica{scaleTarget !== 1 ? 's' : ''}
       {/if}
     </p>
   </div>
   <div class="modal-actions">
     <button class="btn-secondary" onclick={() => showScaleModal = false} title="Close without scaling">Cancel</button>
-    <button class="btn-primary" onclick={scaleApp} disabled={scaleBusy || operationRunning || scaleTarget === (data.application.replicas ?? 1)} title="Apply scaling">
+    <button class="btn-primary" onclick={scaleApp} disabled={scaleBusy || operationRunning || scaleTarget === (data.scalableReplicas ?? 1)} title="Apply scaling">
       {scaleBusy ? 'Scaling...' : 'Apply'}
     </button>
   </div>
